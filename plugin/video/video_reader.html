@@ -463,7 +463,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 23;
+var PLUGIN_VERSION = 24;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14042,6 +14042,7 @@ HevcFallbackPlayer.prototype.demuxAudio = function (bytes) {
 
 HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
   var self = this;
+  this._autoUnmuted = false; /* v24：本集是否已自动取消静音（见 playing 处理器） */
   if (!("MediaSource" in window)) {
     this.audioFailed = true;
     if (this.events.onAudio) this.events.onAudio("failed", "浏览器不支持 MediaSource");
@@ -14066,6 +14067,15 @@ HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
   audio.addEventListener("ended", function () { self.handleEnded(); });
   audio.addEventListener("playing", function () {
     if (!self.audioFailed && self.events.onAudio) self.events.onAudio("ok");
+    /* v24：回落音频已在播（静音起播），一旦真出声就自动取消静音——元素已在
+       播，改 muted 属性不调 play()，不受手势策略拦截（实测：无点按改 muted
+       后元素继续播、blockCount 不涨）。每集只自动一次；用户用音量键显式静
+       音过（_fbUserMuted）就不自动，静音选择留到下一集。 */
+    if (!self._autoUnmuted && self.audio && self.audio.muted && !player._fbUserMuted) {
+      self._autoUnmuted = true;
+      self.audio.muted = false;
+      player.muted = false;
+    }
   });
   audio.addEventListener("error", function () {
     self.audioFailed = true;
@@ -15267,6 +15277,7 @@ function maybeResumeFallbackAudio() {
   if (fb && typeof fb.resumeAudio === "function") fb.resumeAudio();
   player._fbAudioUnmuted = true;
   player.muted = false;
+  player._fbUserMuted = false; /* v24：点按即要声音，清除显式静音标记 */
   renderBottom();
 }
 function togglePlay() {
@@ -15303,6 +15314,7 @@ function seekTo(t) {
 }
 function applyVolume(v, m) {
   player.volume = v; player.muted = m;
+  player._fbUserMuted = !!m; /* v24：用户显式静音/取消静音；自动取消静音须尊重它 */
   if (!m) player._fbAudioUnmuted = true; /* v23：用户主动取消静音后，各集回落音频都有声起播 */
   var b = getBackend();
   if (b) { b.setVolume(v); b.setMuted(m); }
