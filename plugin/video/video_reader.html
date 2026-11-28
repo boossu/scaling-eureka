@@ -463,7 +463,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 27;
+var PLUGIN_VERSION = 28;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14042,6 +14042,13 @@ HevcFallbackPlayer.prototype.demuxAudio = function (bytes) {
 
 HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
   var self = this;
+  /* v28：复用本集手势里已建好的音频元素（playEpisode 早建）——它已在手势
+     里 play() 解锁；重建会丢解锁。token 不符（旧集元素）则先销毁再建。 */
+  if (this.audio && this._audioCreatedToken === player.loadToken) {
+    this.kickAudio();
+    return;
+  }
+  if (this.audio) this._dropAudio();
   this._autoUnmuted = false; /* v24：本集是否已自动取消静音（见 playing 处理器） */
   if (!("MediaSource" in window)) {
     this.audioFailed = true;
@@ -14062,6 +14069,7 @@ HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
      用户第一次点按播放器（任意处）即恢复声音，此后各集都有声起播。 */
   audio.muted = !player._fbAudioUnmuted;
   this.audio = audio;
+  this._audioCreatedToken = player.loadToken; /* v28：记下建元素的集 token，供复用判断 */
   player.muted = audio.muted;
   audio.src = URL.createObjectURL(ms);
   audio.addEventListener("ended", function () { self.handleEnded(); });
@@ -14209,6 +14217,18 @@ HevcFallbackPlayer.prototype.load = async function (sources) {
   }
 };
 
+/* v28：销毁回落音频元素（与原 resetEpisode 内联逻辑一致，仅抽出复用）。 */
+HevcFallbackPlayer.prototype._dropAudio = function () {
+  if (this.audio) {
+    try { this.audio.pause(); } catch (e) {}
+    try { if (this.audio.src.indexOf("blob:") === 0) URL.revokeObjectURL(this.audio.src); } catch (e) {}
+    this.audio.removeAttribute("src");
+    this.audio.load();
+    this.audio = null;
+  }
+  this.mediaSource = null; this.audioSb = null;
+};
+
 HevcFallbackPlayer.prototype.resetEpisode = function () {
   try { if (this.decoder) this.decoder.flush(); } catch (e) {}
   /* v14 流式：停掉旧 mp4box（免得旧块继续往已死实例里喂），复位流式标志。
@@ -14224,14 +14244,13 @@ HevcFallbackPlayer.prototype.resetEpisode = function () {
   this.frameQueue = []; this.firstFrameShown = false;
   this.clockBase = 0; this.clockStart = performance.now();
   this.suppressedWarned = false;
-  if (this.audio) {
-    try { this.audio.pause(); } catch (e) {}
-    try { if (this.audio.src.indexOf("blob:") === 0) URL.revokeObjectURL(this.audio.src); } catch (e) {}
-    this.audio.removeAttribute("src");
-    this.audio.load();
-    this.audio = null;
+  /* v28：本集手势里已建好的音频元素（playEpisode 早建）要留着——毁了它
+     就丢了手势解锁，稍后重建又在手势外。只当元素属于旧集（token 不符）
+     才销毁；留下的元素刚在手势里建、尚未贴段，audioSb（若 sourceopen
+     已开）可直接用。 */
+  if (!(this.audio && this._audioCreatedToken === player.loadToken)) {
+    this._dropAudio();
   }
-  this.mediaSource = null; this.audioSb = null;
   this.audioQueue = []; this.audioQueueIdx = 0;
   this.audioFailed = false; this.audioAttached = false;
 };
@@ -14984,7 +15003,7 @@ var player = {
   rate: 1, seekPreview: null, loadToken: 0, h264Redirect: false,
   fallback: null, fbEvents: {}, hideTimer: 0, flashTimer: 0, dragging: false,
   progressTimer: 0, fakeFullscreen: false, viewportPortrait: true,
-  lastInteractAt: 0, isPortraitVideo: true, userRotated: false, fill: false, kwRetried: false, hgRetried: false, _fsIcon: false
+  lastInteractAt: 0, isPortraitVideo: true, userRotated: false, fill: false, kwRetried: false, hgRetried: false, _fsIcon: false, _nativeAutoUnmuted: false
 };
 
 function playerEls() {
@@ -15292,6 +15311,20 @@ function maybeResumeFallbackAudio() {
   player._fbUserMuted = false; /* v24：点按即要声音，清除显式静音标记 */
   renderBottom();
 }
+/* v28：原生路点按恢复声音（与 WASM maybeResumeFallbackAudio 同款）——
+   原生在播却静音、且不是用户显式静音时，点按即要声音；同时清掉显式
+   静音标记并记下“用户已要过声音”。 */
+function maybeResumeNativeAudio() {
+  if (player.mode === "fallback" || !player.detail) return; /* v28：detail 未选集时 renderBottom 会崩 */
+  var v = $("nativeVideo");
+  if (!v || !v.muted || player._fbUserMuted) return;
+  v.muted = false;
+  player.muted = false;
+  player._fbAudioUnmuted = true;
+  player._fbUserMuted = false;
+  player._nativeAutoUnmuted = true;
+  renderBottom();
+}
 function togglePlay() {
   maybeResumeFallbackAudio();
   var b = getBackend();
@@ -15390,12 +15423,33 @@ function startFallback(srcs, token) {
   });
 }
 
+/* v28：原生路默认静音起播 + 自动取消静音（与 WASM 回落路 v23/v24/v25 同款）。
+   WebView 属浏览器，自动播放策略拦未静音播放；点集手势到取流/起播已过期
+   （红果取流 ~7s），原生 video.play() 未静音即被拒、无声，要用户再点一下。
+   静音 play 不受手势策略拦截；play() 一发起就同步解音（v25 教训：不等
+   "playing" 事件，数据慢时它跟着晚），每集只自动一次，尊重用户显式静音
+   （_fbUserMuted）。通用：原生 video 元素共享，MSE / 直链 / HLS 三路起播
+   都走这个入口；手势内的播/停（togglePlay、“点一下播放”）不动。 */
+function nativeKickPlay(video) {
+  if (!video) return null;
+  video.muted = true;
+  player.muted = true;
+  var p = video.play();
+  if (!player._nativeAutoUnmuted && !player._fbUserMuted) {
+    player._nativeAutoUnmuted = true;
+    video.muted = false;
+    player.muted = false;
+  }
+  return p;
+}
+
 function loadNative() {
   var E = playerEls();
   var v = E.video;
   v.src = player.sources[player.srcIdx] || "";
   v.load();
-  var p = v.play();
+  /* v28：原生默认静音起播 + 同步自动解音（nativeKickPlay），手势过期也不被拦。 */
+  var p = nativeKickPlay(v);
   if (p) p.catch(function () { player.needGesture = true; renderCenter(); });
 }
 
@@ -15446,6 +15500,7 @@ function playEpisode(index) {
   player.kwRetried = false;
   player.hgRetried = false;
   player._hgStarted = false; /* v14：起播标志，每集复位；首帧/起播后 onProgress 不再写加载条 */
+  player._nativeAutoUnmuted = false; /* v28：原生路自动解音标志，每集复位 */
   setAudioStatus("unknown");
   setOrientation(o);
   $("epSheet").classList.add("hidden");
@@ -15512,6 +15567,24 @@ function playEpisode(index) {
   hideCenterBtn();
   requestAnimationFrame(hideCenterBtn);
   setTimeout(hideCenterBtn, 120);
+  /* v28：详情页选集无声——回落音频须在点按手势里解锁。playEpisode 在点按
+     手势内同步跑；这里先建回落音频元素并 play()（静音起播），手势过期
+     （取流 ~7s）后元素已解锁，数据一到即有声。loadStream/load 稍后复用
+     该元素（见 resetEpisode/prepareAudioEarly 的 v28 复用），不再重建。
+     通用：所有源的选集都走 playEpisode；原生路走 nativeKickPlay。
+     v28c：先 resetEpisode 再建元素——旧集的音频 mp4box 在 loadStream
+     之前仍在喂段，audioAttached 还是旧集的 true，旧段会直接贴进新元素
+     的空 SourceBuffer（init 还没到），Chrome 解码器解析失败
+     （CHUNK_DEMUXER_ERROR）并摘掉 SourceBuffer，之后 append 全抛
+     InvalidStateError、audioFailed 置真，新集音频永久静默（V2b 回归）。
+     v28e：只在还没有音频元素时才早建——详情页点集是全新开播放器
+     （exitPlayer 已毁掉旧 fallback），此时没有旧音频可保，早建是必需
+     的（手势里解锁）。播放器内切集（下一集/选集）已有音频元素在播，
+     早建会立刻毁掉它、新元素又没数据，旧集声音断掉整个取流 ~7s
+     （V2b 回归），而 v25 是旧音频播到取流完才切。已有元素时跳过早建，
+     交给 loadStream 按 v25 原样切（resetEpisode + prepareAudioEarly），
+     旧音频取流期间照常播、新集音频因页内已解锁而照常响。 */
+  try { var _v28fb = getFallbackPlayer(); if (_v28fb && !_v28fb.audio) _v28fb.prepareAudioEarly(); } catch (e) {}
   loadCurrentEpisode();
 }
 
@@ -15607,6 +15680,7 @@ function bindPlayer() {
   /* v3：控制条藏着时第一次点按只弹起、不切换播/停；显示时点按照旧播/停。 */
   var onStageTap = function () {
     maybeResumeFallbackAudio();
+    maybeResumeNativeAudio();
     if (!player.showControls) { pokeControls(); return; }
     togglePlay();
   };
@@ -15623,6 +15697,14 @@ function bindPlayer() {
   E.video.addEventListener("play", function () { setPlaying(true); hideCenterBtn(); });
   E.video.addEventListener("playing", function () {
     setPlaying(true); setAudioStatus("ok"); hideCenterBtn();
+    /* v28：原生路自动解音兜底（与 WASM "playing" 处理器同款；同步解音
+       已在 nativeKickPlay 里做，这里只防 play() 时还没解上的情况。
+       每集只自动一次，尊重用户显式静音）。 */
+    if (!player._nativeAutoUnmuted && E.video.muted && !player._fbUserMuted) {
+      player._nativeAutoUnmuted = true;
+      E.video.muted = false;
+      player.muted = false;
+    }
     /* v14 红果 MSE 路：起播即立 _hgStarted（onProgress 不再写加载条），
        并清掉可能残留的“缓冲中…”（只对红果 MSE 生效，不动其他源）。 */
     if (player.detail && player.detail.hongguo && player._hgMseActive) {
@@ -17661,7 +17743,8 @@ function cmsLoadHls(url, token) {
       if (token !== player.loadToken) return;
       player.loadState = "";
       var v = playerEls().video;
-      var p = v.play();
+      /* v28：原生默认静音起播 + 同步自动解音（nativeKickPlay）。 */
+      var p = nativeKickPlay(v);
       if (p) p.catch(function () { player.needGesture = true; renderCenter(); });
       renderCenter();
     });
@@ -20420,7 +20503,8 @@ function hgStartMse(video, session, token) {
             /* v18：MSE 起播也清掉陈旧的 playError。 */
             player.playError = "";
             player.loadState = ""; renderCenter();
-            var p = video.play();
+            /* v28：原生默认静音起播 + 同步自动解音（nativeKickPlay）。 */
+            var p = nativeKickPlay(video);
             if (p) p.catch(function () { player.needGesture = true; renderCenter(); });
             ok({ ok: true, duration: dur, codec: vCodec });
           }
