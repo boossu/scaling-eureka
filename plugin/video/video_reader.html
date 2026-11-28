@@ -100,6 +100,10 @@ img{display:block}
 /* ---------- player ---------- */
 .player-head{margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;gap:8px}
 .player-head .crumb{font-size:14px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* v30：播放器改为详情页上的浮层，不再另起一页。详情页留在 DOM 里（不
+   display:none），播放器以 fixed 浮层盖在详情页上面；同页保留点集手势
+   上下文，音频随手势解锁。关浮层即回到底下仍在的详情页。 */
+#viewPlayer{position:fixed;inset:0;z-index:60;overflow-y:auto;overscroll-behavior:contain;background:var(--bg)}
 #playerWrap{position:relative;margin:0 auto;display:flex;aspect-ratio:9/16;width:100%;max-width:420px;touch-action:none;align-items:center;justify-content:center;overflow:hidden;background:#000}
 #playerWrap[data-orientation="landscape"]:not(.is-fs){aspect-ratio:16/9;max-width:640px}
 #playerWrap:fullscreen{width:100%;height:100%;max-width:none;aspect-ratio:auto}
@@ -148,7 +152,7 @@ img{display:block}
 .ep-sheet-btn{border-radius:8px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.05);padding:8px 4px;font-size:12px;color:#fff}
 .ep-sheet-btn.on{border-color:#fbbf24;background:rgba(251,191,36,.2);color:#fcd34d}
 .player-hint{margin-top:8px;text-align:center;font-size:12px;color:var(--faint)}
-#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:50;border-radius:9999px;background:#262c2f;color:var(--text);padding:10px 18px;font-size:14px;box-shadow:0 4px 16px rgba(0,0,0,.5);max-width:90vw}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:70; /* v30：toast 须盖在播放器浮层之上 */border-radius:9999px;background:#262c2f;color:var(--text);padding:10px 18px;font-size:14px;box-shadow:0 4px 16px rgba(0,0,0,.5);max-width:90vw}
 /* ---------- 请求日志（漫画插件 comic_reader.html 原样） ---------- */
 #log{margin-top:16px;border-radius:16px;border:1px solid var(--border);background:var(--surface);overflow:hidden;box-shadow:0 4px 16px rgba(0,0,0,.3)}
 #log .lh{display:flex;align-items:center;justify-content:space-between;padding:10px 12px}
@@ -463,7 +467,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 29;
+var PLUGIN_VERSION = 30;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14924,10 +14928,18 @@ function loadSearch(query) {
 }
 
 function showView(name) {
-  ["viewBrowse", "viewDetail", "viewPlayer"].forEach(function (id) {
+  /* v30：播放器是详情页上的浮层，不再另起一页——showView("player") 只掀开
+     浮层，不隐藏详情页（详情页留在底下，关浮层即回来）；其它视图照旧
+     切换并停播。 */
+  if (name === "player") {
+    $("viewPlayer").classList.remove("hidden");
+    return;
+  }
+  $("viewPlayer").classList.add("hidden");
+  ["viewBrowse", "viewDetail"].forEach(function (id) {
     $(id).classList.toggle("hidden", id !== "view" + name.charAt(0).toUpperCase() + name.slice(1));
   });
-  if (name !== "player") exitPlayer();
+  exitPlayer();
 }
 
 function openVideo(card) {
@@ -14974,6 +14986,26 @@ function renderDetail() {
     grid.appendChild(b);
   });
   $("epSection").classList.toggle("hidden", d.episodes.length === 0);
+  maybeAutoPlayFirst();
+}
+
+/* v30：打开详情页自动播第 1 集（通用：所有源）。点卡片开详情页那一下就是
+   手势；第 1 集在详情页上的浮层播放器里播（同页浮层，不另起一页），手势
+   上下文保留，音频随手势解锁。每个详情对象只触发一次：每次打开详情都建
+   新的 currentDetail 对象（六个打开入口 openVideo/cmsOpenDetail/
+   hgOpenDetail/genOpenCard/genOpenRuleCard/kuwo 全覆盖，不用逐个置位）；
+   回详情页、切线路是同一对象，不重播。无手势打开（深链/程序导航）时自动
+   播可能被策略拦为静音——静音起播 + 点按播放器恢复（v23/v28 已有），
+   不弹错、不崩。 */
+var lastAutoPlayDetail = null;
+function maybeAutoPlayFirst() {
+  var d = currentDetail;
+  if (!d || d === lastAutoPlayDetail) return;
+  if (!d.episodes || d.episodes.length === 0) return; /* 集未到：等下一次 renderDetail */
+  if ($("viewDetail").classList.contains("hidden")) return; /* 用户已离开详情页 */
+  if (!$("viewPlayer").classList.contains("hidden")) return; /* 播放器已开 */
+  lastAutoPlayDetail = d;
+  playEpisode(0, { noFullscreen: true });
 }
 
 /* ---------------- 播放器 ---------------- */
@@ -15464,7 +15496,7 @@ function autoNextEpisode() {
   showToast("已经是最后一集");
 }
 
-function playEpisode(index) {
+function playEpisode(index, opts) {
   var detail = currentDetail;
   if (!detail || !detail.episodes[index]) return;
   var token = ++player.loadToken;
@@ -15489,7 +15521,7 @@ function playEpisode(index) {
   $("epSheet").classList.add("hidden");
   showView("player");
   /* 点集数 = 立即播 + 全屏（手势窗口内先把全屏要下来）。换集不掉出全屏。 */
-  enterFullscreen(o);
+  if (!opts || !opts.noFullscreen) enterFullscreen(o); /* v30：详情页自动播第 1 集时不抢全屏（无手势），只开浮层 */
   player.fbEvents = {
     onState: function (s, detailMsg) {
       if (token !== player.loadToken) return;
@@ -17642,6 +17674,7 @@ function cmsRenderDetail() {
     grid.appendChild(b);
   });
   $("epSection").classList.toggle("hidden", (d.episodes || []).length === 0);
+  maybeAutoPlayFirst();
 }
 function cmsPlayEpisode(i) {
   var d = currentDetail;
