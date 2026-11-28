@@ -463,7 +463,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 24;
+var PLUGIN_VERSION = 25;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14132,6 +14132,18 @@ HevcFallbackPlayer.prototype.kickAudio = function () {
   if (!this.audio || this.audioFailed) return;
   var self = this;
   var p = this.audio.play();
+  /* v25：play() 一发起就自动取消静音，不等 "playing" 事件——
+     手机 WebView 上 "playing" 要等首段音频数据到了才触发，数据慢时
+     自动解音跟着晚 ~15s（用户原话“自动解音太慢”）。play() 是静音
+     发起的（已放行），随后改 muted 属性不调 play()，不受手势策略
+     拦截（微测证实：同步解静音后元素继续播、blockCount 不涨，数据
+     一到即有声）。每集只自动一次，尊重用户显式静音（_fbUserMuted）。
+     "playing" 处理器保留作兜底。 */
+  if (!self._autoUnmuted && self.audio && self.audio.muted && !player._fbUserMuted) {
+    self._autoUnmuted = true;
+    self.audio.muted = false;
+    player.muted = false;
+  }
   if (p) {
     p.catch(function (e) {
       var name = e instanceof Error ? e.name : "";
