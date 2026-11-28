@@ -463,7 +463,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 26;
+var PLUGIN_VERSION = 27;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14043,21 +14043,6 @@ HevcFallbackPlayer.prototype.demuxAudio = function (bytes) {
 HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
   var self = this;
   this._autoUnmuted = false; /* v24：本集是否已自动取消静音（见 playing 处理器） */
-  /* v26：点集时已建好本集音频元素（手势内解静音），直接复用，不重建；
-     只确保它在播并已解静音。上一集的元素（token 不同）不在此复用。 */
-  if (this.audio && this._audioCreatedToken === player.loadToken) {
-    this.kickAudio();
-    return;
-  }
-  if (this.audio) {
-    /* 上一集残留元素：先清掉再建新的（与 resetEpisode 同款清理）。 */
-    try { this.audio.pause(); } catch (e) {}
-    try { if (this.audio.src.indexOf("blob:") === 0) URL.revokeObjectURL(this.audio.src); } catch (e) {}
-    try { this.audio.removeAttribute("src"); } catch (e) {}
-    try { this.audio.load(); } catch (e) {}
-    this.audio = null;
-    this.mediaSource = null; this.audioSb = null;
-  }
   if (!("MediaSource" in window)) {
     this.audioFailed = true;
     if (this.events.onAudio) this.events.onAudio("failed", "浏览器不支持 MediaSource");
@@ -14077,7 +14062,6 @@ HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
      用户第一次点按播放器（任意处）即恢复声音，此后各集都有声起播。 */
   audio.muted = !player._fbAudioUnmuted;
   this.audio = audio;
-  this._audioCreatedToken = player.loadToken; /* v26：记下本元素属哪一集，供复用/保留判断。 */
   player.muted = audio.muted;
   audio.src = URL.createObjectURL(ms);
   audio.addEventListener("ended", function () { self.handleEnded(); });
@@ -14240,20 +14224,14 @@ HevcFallbackPlayer.prototype.resetEpisode = function () {
   this.frameQueue = []; this.firstFrameShown = false;
   this.clockBase = 0; this.clockStart = performance.now();
   this.suppressedWarned = false;
-  /* v26：本集点集时已建好的音频元素（token 一致）留着复用，不拆；
-     上一集的元素（token 不同）照旧拆掉。 */
-  if (this.audio && this._audioCreatedToken === player.loadToken) {
-    /* 留着：元素与 MediaSource/SourceBuffer 不动，只复位队列/标志（在下面）。 */
-  } else {
-    if (this.audio) {
-      try { this.audio.pause(); } catch (e) {}
-      try { if (this.audio.src.indexOf("blob:") === 0) URL.revokeObjectURL(this.audio.src); } catch (e) {}
-      this.audio.removeAttribute("src");
-      this.audio.load();
-      this.audio = null;
-    }
-    this.mediaSource = null; this.audioSb = null;
+  if (this.audio) {
+    try { this.audio.pause(); } catch (e) {}
+    try { if (this.audio.src.indexOf("blob:") === 0) URL.revokeObjectURL(this.audio.src); } catch (e) {}
+    this.audio.removeAttribute("src");
+    this.audio.load();
+    this.audio = null;
   }
+  this.mediaSource = null; this.audioSb = null;
   this.audioQueue = []; this.audioQueueIdx = 0;
   this.audioFailed = false; this.audioAttached = false;
 };
@@ -19778,6 +19756,31 @@ function hgParseDetail(htmlText) {
       }
       pos = s + 4;
     }
+    /* v27：CENC 辅助信息盒（senc/saio/saiz/sgpd/sbgp）→ free + 清零。
+       这些盒只给解密用（sampleTable 已从原 moov 读走 IV，解密不依赖改写版），
+       但留在 init 里会让 MSE 认为轨道仍加密、等 EME 密钥而不播。
+       与 sinf 同款做法：只改类型、清零内容，不动尺寸（stco 等偏移全保留）。
+       通用：任何 CENC MP4 的 moov 都适用，不针对某个源。 */
+    var auxTypes = ["senc", "saio", "saiz", "sgpd", "sbgp"];
+    for (var ai = 0; ai < auxTypes.length; ai++) {
+      var at = auxTypes[ai];
+      pos = 0;
+      for (;;) {
+        var ap = findBytes(out, strBytes(at), pos);
+        if (ap < 0) break;
+        if (ap >= 4) {
+          var asize = u32be(out, ap - 4);
+          var aend = ap - 4 + asize;
+          if (asize >= 8 && aend <= out.length) {
+            out.set(strBytes("free"), ap);
+            out.fill(0, ap + 4, aend);
+            pos = aend;
+            continue;
+          }
+        }
+        pos = ap + 4;
+      }
+    }
     return out;
   }
 
@@ -20225,6 +20228,55 @@ function hgMseFinish(st) {
   }
   tryEnd();
 }
+/* v27：HEVC level 自适应（通用）——编解码串的 level 逐级降低再问
+   MediaSource.isTypeSupported，取设备支持的最高级。文件常声明远超
+   实际所需的 level（如 720p 标 L186/6.2），硬件只到 5.x，照原串问
+   直接被拒；降级后硬件可解实际内容。返回 {mime, level, codec} 或 null。 */
+function hgAdaptHevcLevel(codec) {
+  var m = /^(hvc1|hev1)\.(\d+)\.([0-9a-fA-F]+)\.([LH])(\d+)(.*)$/.exec(codec || "");
+  if (!m) return null;
+  var fourcc = m[1], profile = m[2], compat = m[3], tier = m[4];
+  var origLevel = parseInt(m[5], 10), rest = m[6] || "";
+  /* 原串已支持时无需降级（调用方一般已判过，这里再守一道，防误调降级）。 */
+  try {
+    if (MediaSource.isTypeSupported('video/mp4; codecs="' + codec + '"')) return null;
+  } catch (e) { /* 忽略，继续降级 */ }
+  var candidates = [183, 180, 156, 153, 150, 123, 120, 93, 90, 63, 60, 30];
+  for (var i = 0; i < candidates.length; i++) {
+    var lv = candidates[i];
+    if (lv >= origLevel) continue;
+    var cand = fourcc + "." + profile + "." + compat + "." + tier + lv + rest;
+    try {
+      if (MediaSource.isTypeSupported('video/mp4; codecs="' + cand + '"')) {
+        return { mime: 'video/mp4; codecs="' + cand + '"', level: lv, codec: cand };
+      }
+    } catch (e) { /* 忽略，继续降级 */ }
+  }
+  return null;
+}
+
+/* v27：把 init 段里 hvcC 盒的 general_level_idc 字节改成指定 level。
+   hvcC 盒：size(4)+type(4)+version(1)+profile字节(1)+compat(4)+约束(6)+level(1)，
+   level 在 type 后第 16 字节。只改 1 个字节、不动尺寸；找不到合法 hvcC 时返回 null。
+   返回改写后的 init 副本（原 init 不动）。 */
+function hgRewriteHvcCLevel(initBytes, level) {
+  var pos = -1;
+  for (var i = 0; i + 4 <= initBytes.length; i++) {
+    if (initBytes[i] === 0x68 && initBytes[i + 1] === 0x76 &&
+        initBytes[i + 2] === 0x63 && initBytes[i + 3] === 0x43) { pos = i; break; }
+  }
+  if (pos < 0 || pos < 4) return null;
+  var size = ((initBytes[pos - 4] << 24) | (initBytes[pos - 3] << 16) |
+              (initBytes[pos - 2] << 8) | initBytes[pos - 1]) >>> 0;
+  if (size < 23 || pos - 4 + size > initBytes.length) return null;
+  if (initBytes[pos + 4] !== 1) return null; /* configurationVersion 须为 1 */
+  var levelPos = pos + 16;
+  if (levelPos >= initBytes.length) return null;
+  var out = new Uint8Array(initBytes);
+  out[levelPos] = level;
+  return out;
+}
+
 /* v14 原生 MSE 路：只在 MediaSource 认 HEVC 编解码时走；先 append 解密后的
    init 段（ftyp+moov），再按顺序 append 媒体段，首个媒体段 append 完即播。
    桌面 Chromium 不支持 HEVC MSE（预期）→ resolve {ok:false}，由调用方
@@ -20301,8 +20353,17 @@ function hgStartMse(video, session, token) {
       if (settled) return;
       if (!vCodec) { fail("无视频轨"); return; }
       var vMime = 'video/mp4; codecs="' + vCodec + '"';
+      var vLevelAdjusted = 0; /* v27：hvcC 实际 level 被改写后的值，0=未改 */
       if (!("MediaSource" in window) || !MediaSource.isTypeSupported(vMime)) {
-        fail("MSE 不支持 " + vCodec); return;
+        /* v27：HEVC level 自适应——文件声明的 level（如 L186/6.2）常远超实际
+           内容所需（720p 只需 L120 左右），硬件只报支持到 5.x，照原串问
+           isTypeSupported 直接被拒。逐级降 level 再问，取设备支持的最高级；
+           命中则把 init 里 hvcC 的 level 字节同步改写（与 MIME 串一致），
+           再用降级后的串建 SourceBuffer。通用：任何 HEVC 源都适用。 */
+        var adj = hgAdaptHevcLevel(vCodec);
+        if (!adj) { fail("MSE 不支持 " + vCodec); return; }
+        vMime = adj.mime;
+        vLevelAdjusted = adj.level;
       }
       var aMime = aCodec ? ('audio/mp4; codecs="' + aCodec + '"') : null;
       if (aMime && !MediaSource.isTypeSupported(aMime)) aMime = null;
@@ -20329,6 +20390,13 @@ function hgStartMse(video, session, token) {
         if (st.audioSb) st.aq = hgSbQueue(st.audioSb, function () { fail("音频追加失败"); });
         /* 3. 先 append init 段（两路 SB 各一份），再接媒体段。 */
         var init = session.initBytes;
+        if (vLevelAdjusted) {
+          /* v27：level 已降级——在 init 副本里把 hvcC 的 level 字节改成
+             降级后的值（与 vMime 一致），原 session.initBytes 不动，
+             MSE 失败回落 WASM 时仍用原始 init。 */
+          init = hgRewriteHvcCLevel(init, vLevelAdjusted);
+          if (!init) { fail("hvcC level 改写失败"); return; }
+        }
         st.vq.push(init);
         if (st.aq) st.aq.push(init);
         /* 4. 接管后续块并排空待发队列（init 已先入队，顺序不错）。 */
@@ -20376,11 +20444,6 @@ function hgLoadCurrentEpisode(token) {
     renderCenter();
     return Promise.resolve();
   }
-  /* v26：点集即建回落音频元素并解静音（手势内），不等取流/解密/MSE。
-     手机上取流约 7s，音频元素晚建则解音跟着晚；元素在手势内建好即
-     play()（手势允许，即使不静音）并同步解静音；loadStream 后复用，
-     不重建。失败/换集时 prepareAudioEarly 按 token 换新元素。 */
-  try { var _v26fb = getFallbackPlayer(); if (_v26fb) _v26fb.prepareAudioEarly(); } catch (e) {}
   /* v14：先停掉上一集的流式会话（不留后台下载），再取流。 */
   hgStopStream();
   player.loadState = "\u6b63\u5728\u53d6\u6d41\u2026";
