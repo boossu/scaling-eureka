@@ -463,7 +463,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 25;
+var PLUGIN_VERSION = 26;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14043,6 +14043,21 @@ HevcFallbackPlayer.prototype.demuxAudio = function (bytes) {
 HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
   var self = this;
   this._autoUnmuted = false; /* v24：本集是否已自动取消静音（见 playing 处理器） */
+  /* v26：点集时已建好本集音频元素（手势内解静音），直接复用，不重建；
+     只确保它在播并已解静音。上一集的元素（token 不同）不在此复用。 */
+  if (this.audio && this._audioCreatedToken === player.loadToken) {
+    this.kickAudio();
+    return;
+  }
+  if (this.audio) {
+    /* 上一集残留元素：先清掉再建新的（与 resetEpisode 同款清理）。 */
+    try { this.audio.pause(); } catch (e) {}
+    try { if (this.audio.src.indexOf("blob:") === 0) URL.revokeObjectURL(this.audio.src); } catch (e) {}
+    try { this.audio.removeAttribute("src"); } catch (e) {}
+    try { this.audio.load(); } catch (e) {}
+    this.audio = null;
+    this.mediaSource = null; this.audioSb = null;
+  }
   if (!("MediaSource" in window)) {
     this.audioFailed = true;
     if (this.events.onAudio) this.events.onAudio("failed", "浏览器不支持 MediaSource");
@@ -14062,6 +14077,7 @@ HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
      用户第一次点按播放器（任意处）即恢复声音，此后各集都有声起播。 */
   audio.muted = !player._fbAudioUnmuted;
   this.audio = audio;
+  this._audioCreatedToken = player.loadToken; /* v26：记下本元素属哪一集，供复用/保留判断。 */
   player.muted = audio.muted;
   audio.src = URL.createObjectURL(ms);
   audio.addEventListener("ended", function () { self.handleEnded(); });
@@ -14224,14 +14240,20 @@ HevcFallbackPlayer.prototype.resetEpisode = function () {
   this.frameQueue = []; this.firstFrameShown = false;
   this.clockBase = 0; this.clockStart = performance.now();
   this.suppressedWarned = false;
-  if (this.audio) {
-    try { this.audio.pause(); } catch (e) {}
-    try { if (this.audio.src.indexOf("blob:") === 0) URL.revokeObjectURL(this.audio.src); } catch (e) {}
-    this.audio.removeAttribute("src");
-    this.audio.load();
-    this.audio = null;
+  /* v26：本集点集时已建好的音频元素（token 一致）留着复用，不拆；
+     上一集的元素（token 不同）照旧拆掉。 */
+  if (this.audio && this._audioCreatedToken === player.loadToken) {
+    /* 留着：元素与 MediaSource/SourceBuffer 不动，只复位队列/标志（在下面）。 */
+  } else {
+    if (this.audio) {
+      try { this.audio.pause(); } catch (e) {}
+      try { if (this.audio.src.indexOf("blob:") === 0) URL.revokeObjectURL(this.audio.src); } catch (e) {}
+      this.audio.removeAttribute("src");
+      this.audio.load();
+      this.audio = null;
+    }
+    this.mediaSource = null; this.audioSb = null;
   }
-  this.mediaSource = null; this.audioSb = null;
   this.audioQueue = []; this.audioQueueIdx = 0;
   this.audioFailed = false; this.audioAttached = false;
 };
@@ -20354,6 +20376,11 @@ function hgLoadCurrentEpisode(token) {
     renderCenter();
     return Promise.resolve();
   }
+  /* v26：点集即建回落音频元素并解静音（手势内），不等取流/解密/MSE。
+     手机上取流约 7s，音频元素晚建则解音跟着晚；元素在手势内建好即
+     play()（手势允许，即使不静音）并同步解静音；loadStream 后复用，
+     不重建。失败/换集时 prepareAudioEarly 按 token 换新元素。 */
+  try { var _v26fb = getFallbackPlayer(); if (_v26fb) _v26fb.prepareAudioEarly(); } catch (e) {}
   /* v14：先停掉上一集的流式会话（不留后台下载），再取流。 */
   hgStopStream();
   player.loadState = "\u6b63\u5728\u53d6\u6d41\u2026";
