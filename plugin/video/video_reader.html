@@ -498,7 +498,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 51;
+var PLUGIN_VERSION = 52;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14831,7 +14831,9 @@ function genSanitizeHeaders(headers) {
 }
 function fetchText(url, opts) {
   opts = opts || {};
-  return fetch(url, { method: opts.method || "GET", headers: genSanitizeHeaders(opts.headers || {}), body: opts.body, signal: opts.signal }).then(function (res) {
+  var init = { method: opts.method || "GET", headers: genSanitizeHeaders(opts.headers || {}), body: opts.body, signal: opts.signal };
+  if (opts.referrerPolicy) init.referrerPolicy = opts.referrerPolicy; /* v52：调用方显式给的 referrerPolicy 才带上（其它调用方行为不变）。 */
+  return fetch(url, init).then(function (res) {
     if (!res.ok) throw new Error("HTTP " + res.status);
     return res.text();
   });
@@ -14889,6 +14891,13 @@ function serializeGenBody(body, headers) {
   }
   return String(body);
 }
+/* v52：规则地址的主线程取数（genRunJs/genRunLazy 预取 + Worker fetch 桥）一律 referrerPolicy "unsafe-url"。
+   手机上的阅读器上下文不发 Referer（加载上下文的 no-referrer 策略），认 Referer 的站（如醉色：
+   任意非空 Referer 都放行、空 Referer 回 2434 字节门页）就恒回门页、列表 0 卡，且预取“成功”
+   拿到门页、日志无报错、查无可查（v51 手机实测 4 条 HTTP 200 · 2434 字符）。unsafe-url 强制发页面
+   自身完整地址当 Referer、覆盖文档策略（no-referrer 页实测：仍发 Referer、门页变真列表 33594 字节）；
+   单写 referrer 选项的跨域值会被浏览器忽略（见 defaultFetchRange 注释 + 实测），所以靠 policy、
+   不靠 referrer 值。只影响 sandboxFetchText 的三处调用；星芽/CMS/红果/酷短走 fetchText 直调、不受影响。 */
 function sandboxFetchText(url, opts) {
   opts = opts || {};
   var parsed;
@@ -14907,7 +14916,7 @@ function sandboxFetchText(url, opts) {
     ctrl = new AbortController();
     timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, ms);
   }
-  return fetchText(parsed.url, { method: method, headers: headers, body: bodyText, signal: ctrl ? ctrl.signal : undefined, logSrc: opts.logSrc }).then(function (t) { /* v51：logSrc 透传给 fetchText 包装层（日志源字段用）。 */
+  return fetchText(parsed.url, { method: method, headers: headers, body: bodyText, signal: ctrl ? ctrl.signal : undefined, logSrc: opts.logSrc, referrerPolicy: "unsafe-url" }).then(function (t) { /* v51：logSrc 透传给 fetchText 包装层（日志源字段用）。v52：referrerPolicy unsafe-url（见上）。 */
     if (timer) clearTimeout(timer);
     return t;
   }).catch(function (e) {
