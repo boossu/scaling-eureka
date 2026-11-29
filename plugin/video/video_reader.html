@@ -467,7 +467,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 32;
+var PLUGIN_VERSION = 33;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14046,8 +14046,10 @@ HevcFallbackPlayer.prototype.demuxAudio = function (bytes) {
 
 HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
   var self = this;
-  /* v29：v28 的手势里提前解锁是错方向，已删。v32：音频元素平时每集新建，
-     自动续播时复用（QQ 音乐模式，见 resetEpisode 的记号）。 */
+  /* v29：v28 的手势里提前解锁是错方向，已删。v33：音频元素全程复用
+     （QQ 音乐模式）——resetEpisode 换集时只停住元素不销毁，这里 this.audio
+     一直在，直接复用它，只换 src，不重建、不重挂元素监听（ended/playing/
+     error 只挂一次，重挂会触发两次）。新建分支只在播放器会话的第一集走。 */
   this._autoUnmuted = false; /* v24：本集是否已自动取消静音（见 playing 处理器） */
   if (!("MediaSource" in window)) {
     this.audioFailed = true;
@@ -14062,11 +14064,11 @@ HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
   }
   var ms = new MediaSource();
   this.mediaSource = ms;
-  /* v32：复用音频元素（QQ 音乐模式：单一元素全程复用，解锁跟着元素走）——
-     resetEpisode 在自动续播时把元素停住留下了（this.audio 还在），直接复用
-     它，只换 src，不重建、不重挂元素监听（ended/playing/error 只挂一次，
-     重挂会触发两次）。手动换集在 resetEpisode 里已销毁元素（v30 原样），
-     这里 this.audio 为空，走新建分支，初始 muted 与监听与 v30 一字不差。 */
+  /* v33：复用音频元素（QQ 音乐模式：单一元素全程复用，解锁跟着元素走）——
+     resetEpisode 换集时把元素停住留下了（this.audio 还在），直接复用它，
+     只换 src，不重建、不重挂元素监听（ended/playing/error 只挂一次，
+     重挂会触发两次）。新建分支只在播放器会话的第一集走，初始 muted 与
+     监听与 v30 一字不差。 */
   var audio = this.audio;
   if (!audio) {
     audio = new Audio();
@@ -14258,18 +14260,18 @@ HevcFallbackPlayer.prototype.resetEpisode = function () {
   this.frameQueue = []; this.firstFrameShown = false;
   this.clockBase = 0; this.clockStart = performance.now();
   this.suppressedWarned = false;
-  /* v32：自动续播复用音频元素（QQ 音乐模式）——只对自动续播那一集
-     （loadToken 与 autoNextEpisode 记的 _autoAdvanceToken 一致）停住旧
-     元素但不销毁：pause、清 src、load（与 QQ 音乐 loadCurrent 同款），
-     元素本身留着给 prepareAudioEarly 复用，第一次点按的解锁跟着元素走，
-     自动续播不用新手势也有声。手动换集（记号对不上）照 v30 销毁重建。 */
-  var reuseAudio = (player._autoAdvanceToken === player.loadToken);
+  /* v33：音频元素全程复用（QQ 音乐模式，用户 2026-11-29 10:40 纠正：
+     “点击下一集也是用音频元素复用”）——自动续播、手动下一集、手动选集
+     全部只换 src 不重建元素。换集时只停住旧元素：pause、清 src、load
+     （与 QQ 音乐 loadCurrent 同款），元素本身留着给 prepareAudioEarly
+     复用，第一次点按的解锁跟着元素走，全程不用新手势也有声。v32 只对
+     自动续播复用（_autoAdvanceToken 记号），手动换集还销毁重建，与用户
+     说的设计不符，改掉。元素只在退出播放器（destroy）时销毁。 */
   if (this.audio) {
     try { this.audio.pause(); } catch (e) {}
     try { if (this.audio.src.indexOf("blob:") === 0) URL.revokeObjectURL(this.audio.src); } catch (e) {}
     this.audio.removeAttribute("src");
     this.audio.load();
-    if (!reuseAudio) this.audio = null;
   }
   this.mediaSource = null; this.audioSb = null;
   this.audioQueue = []; this.audioQueueIdx = 0;
@@ -15528,11 +15530,8 @@ function autoNextEpisode() {
   if (!d || !d.episodes || d.episodes.length === 0) return;
   if (player.index < d.episodes.length - 1) {
     playEpisode(player.index + 1);
-    /* v32：把这次取流记成自动续播（按 loadToken 认）。回落播放器的
-       resetEpisode/prepareAudioEarly 只对这一集复用 ep1 的音频元素
-       （QQ 音乐模式：单一元素全程复用，解锁跟着元素走）；之后任何一次
-       手动换集都会把 loadToken +1，记号随即失效，手动路保持 v30 原样。 */
-    player._autoAdvanceToken = player.loadToken;
+    /* v33：v32 的 _autoAdvanceToken 记号已删——音频元素现在全程复用
+       （见 resetEpisode），自动续播与手动换集同一条复用路，不用记号区分。 */
     return;
   }
   showToast("已经是最后一集");
