@@ -492,13 +492,13 @@ img{display:block}
     <p class="player-hint">点画面播 / 停 · 拖进度条快进 · 旋转按钮切横竖屏</p>
   </section>
   <aside id="log" aria-label="请求日志">
-    <div class="lh"><h2>请求日志 <span id="logCount">0 条</span></h2><div class="btns"><button type="button" id="logToggle">收起</button><button type="button" id="logClear">清空</button></div></div>
+    <div class="lh"><h2>请求日志 <span id="logFilterLabel"></span> <span id="logCount">0 条</span></h2><div class="btns"><button type="button" id="logFilterBtn">全部</button><button type="button" id="logToggle">收起</button><button type="button" id="logClear">清空</button></div></div>
     <ol id="logList"></ol>
   </aside>
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 50;
+var PLUGIN_VERSION = 51;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14907,7 +14907,7 @@ function sandboxFetchText(url, opts) {
     ctrl = new AbortController();
     timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, ms);
   }
-  return fetchText(parsed.url, { method: method, headers: headers, body: bodyText, signal: ctrl ? ctrl.signal : undefined }).then(function (t) {
+  return fetchText(parsed.url, { method: method, headers: headers, body: bodyText, signal: ctrl ? ctrl.signal : undefined, logSrc: opts.logSrc }).then(function (t) { /* v51：logSrc 透传给 fetchText 包装层（日志源字段用）。 */
     if (timer) clearTimeout(timer);
     return t;
   }).catch(function (e) {
@@ -16157,27 +16157,55 @@ function bindPlayer() {
 
 /* ---------------- 请求日志（漫画插件 comic_reader.html 原样） ---------------- */
 
-var cmsLogState = { logs: [], logOpen: true };
+var cmsLogState = { logs: [], logOpen: true, logFilter: "cur" }; /* v51：日志默认按当前源过滤（"cur"）；"all" 看全部。 */
 var logId = 0;
 function esc(s) { return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
 function nowTime() { var d = new Date(); function p(n) { return (n < 10 ? "0" : "") + n; } return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds()); }
 function pushLog(e) {
   logId++;
-  cmsLogState.logs.unshift({ id: logId, time: nowTime(), label: e.label, url: e.url, ok: e.ok, detail: e.detail, ms: e.ms || 0 });
+  cmsLogState.logs.unshift({ id: logId, time: nowTime(), label: e.label, url: e.url, ok: e.ok, detail: e.detail, ms: e.ms || 0, src: e.src || "" }); /* v51：条目带源字段（过滤用）。 */
   if (cmsLogState.logs.length > 300) cmsLogState.logs.length = 300;
   renderLog();
+}
+/* v51：Worker 取数记日志——Worker 里 __syncXhr 的每条真实请求（预取表命中、hiker://page/ 子页不记，主线程预取已记过）。
+   标签用源标题 + “·请求”，条目带源字段，与主线程 fetchText 包装层同一套。 */
+function genLogWorkerFetched(srcId, list) {
+  var src = null;
+  try { src = findSource(srcId); } catch (e) {}
+  var label = (src && src.title) ? (src.title + "·请求") : "请求";
+  for (var i = 0; i < list.length; i++) {
+    var f = list[i] || {};
+    pushLog({ src: srcId, label: label, url: f.url || "", ok: !!f.ok,
+      detail: f.ok ? ("HTTP " + (f.status || 200) + " · " + (f.bytes || 0) + " 字符") : (f.err || "取数失败"),
+      ms: f.ms || 0 });
+  }
+}
+/* v51：当前选中的源 id——cms.view 是最后一次切换的视图（通用源为源 id，内置为 xy/kuwo/hongguo，CMS 注册/详情页为 cms）。 */
+function genLogCurSrc() {
+  var v = (typeof cms !== "undefined" && cms.view) || "";
+  if (v === "registry" || v === "source") return "cms";
+  return v || "xy";
 }
 function renderLog() {
   var ol = $("logList");
   if (!ol) return;
-  $("logCount").textContent = cmsLogState.logs.length + " 条";
+  /* v51：默认只显示当前选中源的请求（用户原话：用哪个网站请求 就显示哪个网站的日志）；
+     logFilter "all" 时显示全部；无源字段的旧条目只在“全部”里出现。 */
+  var curSrc = genLogCurSrc();
+  var showAll = cmsLogState.logFilter === "all";
+  var shown = cmsLogState.logs.filter(function (l) { return showAll || (l.src && l.src === curSrc); });
+  var fl = $("logFilterLabel");
+  if (fl) { var _fs = null; try { _fs = findSource(curSrc); } catch (e) {} fl.textContent = showAll ? "· 全部" : "· " + ((_fs && _fs.title) || curSrc); }
+  var fb = $("logFilterBtn");
+  if (fb) fb.textContent = showAll ? "当前源" : "全部";
+  $("logCount").textContent = shown.length + " 条";
   if (!cmsLogState.logOpen) { ol.classList.add("hidden"); $("logToggle").textContent = "展开"; return; }
   ol.classList.remove("hidden");
   $("logToggle").textContent = "收起";
-  if (!cmsLogState.logs.length) { ol.innerHTML = '<li class="none">还没有请求。点任意分类或卡片，这里就会多一条。</li>'; return; }
+  if (!shown.length) { ol.innerHTML = '<li class="none">当前源还没有请求。点任意分类或卡片，这里就会多一条。</li>'; return; }
   var html = "";
-  for (var i = 0; i < cmsLogState.logs.length; i++) {
-    var l = cmsLogState.logs[i];
+  for (var i = 0; i < shown.length; i++) {
+    var l = shown[i];
     html += '<li title="' + esc(l.url) + '"><span class="dot ' + (l.ok ? "ok" : "bad") + '"></span>'
       + '<span class="tm">' + l.time + '</span><span class="lb">' + esc(l.label) + '</span>'
       + '<span class="dt' + (l.ok ? "" : " bad") + '">' + esc(l.detail) + '</span>'
@@ -16203,12 +16231,18 @@ fetchText = function (url, opts) {
     : /hongguoduanju\.com\/category\//.test(url) ? "红果·列表"
     : /hongguoduanju\.com\/rank\//.test(url) ? "红果·榜单"
     : /hongguoduanju\.com\/detail\?series_id/.test(url) ? "红果·详情"
-    : /hongguo\.json/.test(url) ? "规则·红果" : "星芽·请求";
+    : /hongguo\.json/.test(url) ? "规则·红果" : "请求"; /* v51：默认标签不再冒充“星芽·请求”——未匹配的请求就是“请求”。 */
+  var o = opts || {}; /* v51：opts.logSrc（通用引擎主线程预取传进来的源 id）。 */
+  var src = "";
+  if (/account\/login|theater\/|v3\/search|xingya\.json/.test(url)) src = "xy";
+  else if (/shortplay\/|mobi\.s|kuwo\.json/.test(url)) src = "kuwo";
+  else if (/hongguoduanju\.com|hongguo\.json/.test(url)) src = "hongguo";
+  else if (o.logSrc) { src = o.logSrc; var _gs = null; try { _gs = findSource(src); } catch (e) {} if (_gs && _gs.title) label = _gs.title + "·请求"; } /* v51：通用引擎主线程预取——源字段与标签按调用方给的 logSrc 定。 */
   return _origFetchText(url, opts).then(function (text) {
-    pushLog({ label: label, url: url, ok: true, detail: "HTTP 200 · " + text.length + " 字符", ms: Date.now() - t0 });
+    pushLog({ src: src, label: label, url: url, ok: true, detail: "HTTP 200 · " + text.length + " 字符", ms: Date.now() - t0 });
     return text;
   }).catch(function (e) {
-    pushLog({ label: label, url: url, ok: false, detail: (e && e.message ? e.message : String(e)), ms: Date.now() - t0 });
+    pushLog({ src: src, label: label, url: url, ok: false, detail: (e && e.message ? e.message : String(e)), ms: Date.now() - t0 });
     throw e;
   });
 };
@@ -16254,10 +16288,10 @@ function cmsFetchText(label, url, summarize) {
   return _origFetchText(url).then(function (text) {
     var extra = "";
     if (summarize) { try { extra = summarize(text) || ""; } catch (e) { extra = ""; } }
-    pushLog({ label: label, url: url, ok: true, detail: "HTTP 200 · " + text.length + " 字符" + (extra ? " · " + extra : ""), ms: Date.now() - t0 });
+    pushLog({ src: "cms", label: label, url: url, ok: true, detail: "HTTP 200 · " + text.length + " 字符" + (extra ? " · " + extra : ""), ms: Date.now() - t0 });
     return text;
   }).catch(function (e) {
-    pushLog({ label: label, url: url, ok: false, detail: (e && e.message ? e.message : String(e)), ms: Date.now() - t0 });
+    pushLog({ src: "cms", label: label, url: url, ok: false, detail: (e && e.message ? e.message : String(e)), ms: Date.now() - t0 });
     throw e;
   });
 }
@@ -16514,6 +16548,7 @@ function cmsShowView(name) {
     if (activeId === "xy") $("rules").classList.remove("hidden");
     if (active.kind === "generic") renderGenBrowse(active);
   }
+  renderLog(); /* v51：切源后日志按新当前源重过滤。 */
 }
 function cmsShowXy() {
   cms.detailFrom = null;
@@ -16756,6 +16791,8 @@ function srcTabClick(s) {
   if (s.id === "kuwo") { kwShowTab(); return; }
   if (s.id === "hongguo") { hgShowTab(); return; }
   showView("browse"); cmsShowView(s.id);
+  var st8 = null; try { st8 = genStateFor(s); } catch (e) {} /* v51 T8：搜完点来源卡回默认列表——浏览态只重渲染，isSearch 不清、搜索结果一直留着；点卡时若在搜索态，清掉并重载默认列表（非搜索态不重取，保留已加载的列表）。 */
+  if (st8 && st8.isSearch) genLoadCategory(s.id, (st8.cats && st8.cats[0] && st8.cats[0].k) || "", 1, false);
 }
 function renderSrcTabs() {
   var bar = $("srcTabs");
@@ -16954,6 +16991,7 @@ function genAbsUrl(ref, base) {
   if (!u || !base) return u;
   var mk = genMarkerOf(u);
   var core = mk ? mk.base : u;
+  if (!core) return u; /* v51：裸 [LAZY:n]/[RULE:n] 标记（core 为空）无基地址可补，原样保留——new URL("", base) 会凭空造出 base 串，翻转 genRunLazy 的分支（v50 虎牙回归：卡 ref 被改成 hiker://empty[LAZY:1]，genRunLazy 走预取分支、input 被置成假基地址）。 */
   if (/^(https?:\/\/|hiker:\/\/|toast:\/\/|javascript:|data:|#)/i.test(core) || core.indexOf("@") === 0) return u;
   try {
     var abs = new URL(core, String(base)).toString();
@@ -17083,7 +17121,7 @@ function genRuleCtx(st) {
 function genRunPreRule(st, code) {
   var rc = genRuleCtx(st);
   return HikerSandbox.run(code, st.vars, 30000, {
-    MY_URL: "", MY_PAGE: 1, KEY: "", resCode: "", MY_RULE: rc.MY_RULE, MY_KEY: "", pages: rc.pages,
+    MY_URL: "", MY_PAGE: 1, KEY: "", resCode: "", MY_RULE: rc.MY_RULE, MY_KEY: "", pages: rc.pages, _logSrc: st.src.id, /* v51：本次 run 的源（Worker 取数记日志用）。 */
     items: st.items || {}, config: st.config || {}, params: {}
   }).then(function () {
     var lv = HikerSandbox.lastVars();
@@ -17114,18 +17152,35 @@ function genEnsurePreRule(src) {
   });
   return st.preRulePromise;
 }
+/* v51：hiker://empty## 是海阔规则的占位主机位（规则常在 find 里 MY_URL.replace("hiker://empty##", host) 拼真实地址，如醉色）；
+   引擎预取时按 config.host（preRule 的 initConfig 写入）先解析成真实地址再取——否则主线程 fetch 占位地址必然失败（Failed to fetch），
+   Worker 只能自己发 XHR（发不出 Referer，站方回门页、列表恒 0 卡）。解析与规则同款字面替换，不做斜杠归一化，保证预取表键与规则实际取的地址逐字相同；
+   host 为空时不解析、原样走。 */
+function genResolveHikerHost(st, url) {
+  var u = String(url || "");
+  if (u.indexOf("hiker://empty##") !== 0) return u;
+  var host = (st && st.config && st.config.host) || "";
+  if (!host) return u;
+  return String(host) + u.slice("hiker://empty##".length);
+}
 /* 在沙箱里跑一段规则 js。ctx: {url, page, key}。 */
 function genRunJs(st, code, ctx) {
   var url = ctx.url || "";
   var resCode = "";
   var fetchErr = null;
   var rc = genRuleCtx(st);
-  var preP = url
-    ? sandboxFetchText(url, { timeoutMs: 25000 }).then(function (t) { resCode = t; }).catch(function (e) { fetchErr = e; })
+  var preUrl = genResolveHikerHost(st, url); /* v51：占位主机位先按 config.host 解析成真实地址再预取（见 genResolveHikerHost）。 */
+  var preP = preUrl
+    ? sandboxFetchText(preUrl, { timeoutMs: 25000, logSrc: st.src.id }).then(function (t) { resCode = t; }).catch(function (e) { fetchErr = e; })
     : Promise.resolve();
   return preP.then(function () {
+    var syncFetch = {}; /* v51：预取表进 Worker——规则的 fetch(MY_URL) 先读表（主线程取数带页面 Referer），不命中才自己发 XHR；键同时挂原串与解析后地址（规则可能取任一形态）。 */
+    if (resCode) {
+      syncFetch[url] = resCode;
+      if (preUrl !== url) syncFetch[preUrl] = resCode;
+    }
     return HikerSandbox.run(code, st.vars, 30000, {
-      MY_URL: url, MY_PAGE: ctx.page || 1, KEY: ctx.key || "", resCode: resCode,
+      MY_URL: url, MY_PAGE: ctx.page || 1, KEY: ctx.key || "", resCode: resCode, syncFetch: syncFetch, _logSrc: st.src.id,
       MY_RULE: rc.MY_RULE, MY_KEY: ctx.key || "", pages: rc.pages,
       items: st.items || {}, config: st.config || {}, params: ctx.params || {}
     });
@@ -17530,7 +17585,7 @@ function genOpenCard(srcId, card) {
     var rc7 = genRuleCtx(st);
     genEnsurePreRule(src).then(function () {
       return HikerSandbox.run(ilr, st.vars, 30000, {
-        MY_URL: "", MY_PAGE: 1, KEY: "", input: "", resCode: "", syncFetch: {},
+        MY_URL: "", MY_PAGE: 1, KEY: "", input: "", resCode: "", syncFetch: {}, _logSrc: st.src.id,
         MY_RULE: rc7.MY_RULE, MY_KEY: "", pages: rc7.pages,
         items: st.items || {}, config: st.config || {}, params: {}
       });
@@ -17672,7 +17727,7 @@ function genRunLazy(st, cap, baseUrl) {
   var rc = genRuleCtx(st);
   if (!baseUrl) { /* v36 P3：基地址为空（如首页/分类切换钮的 [LAZY:n]）——不预取，直接跑。 */
     return HikerSandbox.run(genInvokeCapSrc(cap), st.vars, 30000, {
-      MY_URL: "", MY_PAGE: 1, KEY: "", input: (cap && cap.sel) || "", resCode: "", syncFetch: {}, /* v47：$(x).lazyRule 的 input 就是 x（Hiker 语义），裸 [LAZY:n] 卡靠它取房间号；有基地址的集数路不受影响（另分支）。 */
+      MY_URL: "", MY_PAGE: 1, KEY: "", input: (cap && cap.sel) || "", resCode: "", syncFetch: {}, _logSrc: st.src.id, /* v47：$(x).lazyRule 的 input 就是 x（Hiker 语义），裸 [LAZY:n] 卡靠它取房间号；有基地址的集数路不受影响（另分支）。 */
       MY_RULE: rc.MY_RULE, MY_KEY: "", pages: rc.pages,
       items: st.items || {}, config: st.config || {}, params: {}
     }).then(function (value) {
@@ -17690,16 +17745,17 @@ function genRunLazy(st, cap, baseUrl) {
       return value.trim();
     });
   }
-  return sandboxFetchText(baseUrl, { timeoutMs: 25000 }).then(function (text) {
+  var preUrl = genResolveHikerHost(st, baseUrl); /* v51：同 genRunJs（占位主机位先解析）。 */
+  return sandboxFetchText(preUrl, { timeoutMs: 25000, logSrc: st.src.id }).then(function (text) {
     return { text: text };
   }).catch(function (e) {
     fetchErr = e;
     return { text: "" };
   }).then(function (pre) {
     var syncFetch = {};
-    if (pre.text) syncFetch[baseUrl] = pre.text;
+    if (pre.text) { syncFetch[baseUrl] = pre.text; if (preUrl !== baseUrl) syncFetch[preUrl] = pre.text; } /* v51：键同时挂原串与解析后地址。 */
     return HikerSandbox.run(genInvokeCapSrc(cap), st.vars, 30000, {
-      MY_URL: baseUrl, MY_PAGE: 1, KEY: "", input: baseUrl, resCode: pre.text, syncFetch: syncFetch,
+      MY_URL: baseUrl, MY_PAGE: 1, KEY: "", input: baseUrl, resCode: pre.text, syncFetch: syncFetch, _logSrc: st.src.id,
       MY_RULE: rc.MY_RULE, MY_KEY: "", pages: rc.pages,
       items: st.items || {}, config: st.config || {}, params: genParamsOf(baseUrl)
     }).then(function (value) {
@@ -18673,6 +18729,7 @@ var HikerSandbox = (function () {
     "var __captured = {};",
     "var __capSeq = 0; /* v20 P2：单调递增、不随 run 重置——捕获 id 跨 run 唯一，引擎按 kind:id 存，列表 run 与子页 run 的描述符不再互相覆盖。 */",
     "var __syncFetch = {}; /* v20 P2：lazyRule 执行时预取文本的同步返回表（见 run 里 __syncFetch 赋值与 fetchText）。 */",
+    "var __fetched = []; /* v51：Worker 取数记录（每条真实 __syncXhr：url/ok/ms/bytes/status；预取表命中与 hiker://page/ 子页不记，主线程预取已记过）。 */",
     "var __pages = null; /* v42：规则的 pages（供 request(\"hiker://page/X\") 解析子页）。 */",
     "function __pageOf(name) { /* v42：按 name/path 找一页，返回去 js: 前缀的代码。 */",
     "  var pages = __pages;",
@@ -18790,7 +18847,7 @@ var HikerSandbox = (function () {
     "  if (xhr.status < 200 || xhr.status >= 300) throw new Error(\"HTTP \" + xhr.status);",
     "  var hdrs = {}; /* v47：响应头收进 {小写名:[值]}（供 withHeaders 取 location）。 */",
     "  try { var rawH = xhr.getAllResponseHeaders() || \"\"; var lines = rawH.split(/\\r?\\n/); for (var hi = 0; hi < lines.length; hi++) { var ci = lines[hi].indexOf(\":\"); if (ci > 0) { var hk = lines[hi].slice(0, ci).trim().toLowerCase(); var hv = lines[hi].slice(ci + 1).trim(); if (hk) hdrs[hk] = [hv]; } } } catch (e) {}",
-    "  return { text: xhr.responseText, url: xhr.responseURL || url, headers: hdrs };",
+    "  return { text: xhr.responseText, url: xhr.responseURL || url, headers: hdrs, status: xhr.status }; /* v51：带状态码（日志详情用）。 */",
     "}",
     "function fetchText(url, opts) { /* v36 P3：同步取数（Hiker 的 request() 是同步的）。先查 __syncFetch 预取表，再同步 XHR；返回 thenable 字符串。 */",
     "  var u = String(url);",
@@ -18813,7 +18870,9 @@ var HikerSandbox = (function () {
     "    if (/application\\/json/i.test(ct)) body = JSON.stringify(body);",
     "    else { var parts = []; for (var bk in body) parts.push(encodeURIComponent(bk) + \"=\" + encodeURIComponent(body[bk] == null ? \"\" : String(body[bk]))); if (!ct) headers[\"Content-Type\"] = \"application/x-www-form-urlencoded\"; body = parts.join(\"&\"); }",
     "  }",
-    "  var xr = __syncXhr(method, p.url, headers, body);",
+    "  var xr; var __ft0 = Date.now(); /* v51：记一条 Worker 取数（见 __fetched）。 */",
+    "  try { xr = __syncXhr(method, p.url, headers, body); __fetched.push({ url: p.url, ok: true, ms: Date.now() - __ft0, bytes: (xr.text || \"\").length, status: xr.status || 0 }); }",
+    "  catch (__fe) { __fetched.push({ url: p.url, ok: false, ms: Date.now() - __ft0, err: String((__fe && __fe.message) || __fe) }); throw __fe; }",
     "  if (o.withHeaders) { /* v47：Hiker request({withHeaders:true})——返回 {headers, body} 的 JSON 串；同步 XHR 拦不住重定向，改用最终地址 responseURL 充 location（规则要的就是跳转后的真实地址）；redirect:false 同样无法由同步 XHR 兑现，见上。 */",
     "    var hm = {}; for (var hk2 in xr.headers) hm[hk2] = xr.headers[hk2];",
     "    if (xr.url && xr.url !== p.url) hm.location = [xr.url];",
@@ -18851,7 +18910,7 @@ var HikerSandbox = (function () {
     "function setResult(v) {",
     "  if (__done[__runId]) return;",
     "  __done[__runId] = true;",
-    "  self.postMessage({ type: \"result\", id: __runId, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, config: __config, refresh: __refresh });",
+    "  self.postMessage({ type: \"result\", id: __runId, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, config: __config, refresh: __refresh, fetched: __fetched }); /* v51 */",
     "}",
     "var PC_UA = \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36\"; /* v47：Hiker 桌面 UA 常量。注：User-Agent 是浏览器禁设头，setRequestHeader 会被静默忽略，实际发出的是浏览器默认 UA；这里只保证名字存在、规则不报错。 */",
     "var MOBILE_UA = \"Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36\"; /* v47：Hiker 移动 UA 常量（同 PC_UA 说明）。 */",
@@ -18940,6 +18999,7 @@ var HikerSandbox = (function () {
     "  __syncFetch = (m.ctx && m.ctx.syncFetch) || {};",
     "  __pages = (m.ctx && m.ctx.pages) || null; /* v42 */",
     "  __captured = {};",
+    "  __fetched = []; /* v51：取数记录随 run 重置。 */",
     "  __required = {}; /* v49：$.require 模块缓存随 run 重置（跨规则不串页）。 */",
     "  __required = {}; /* v49：$.require 模块缓存随 run 重置（跨规则不串页）。 */",
     "  var __ctx = m.ctx || {};",
@@ -18958,18 +19018,18 @@ var HikerSandbox = (function () {
     "      });",
     "    } else if (!__done[m.id]) {",
     "      __done[m.id] = true;",
-    "      self.postMessage({ type: \"result\", id: m.id, ok: true, value: (r === undefined ? null : r), captured: __captured, vars: __vars, items: __items, config: __config, refresh: __refresh });",
+    "      self.postMessage({ type: \"result\", id: m.id, ok: true, value: (r === undefined ? null : r), captured: __captured, vars: __vars, items: __items, config: __config, refresh: __refresh, fetched: __fetched }); /* v51 */",
     "    }",
     "  } catch (err) {",
     "    if (__done[m.id]) return;",
     "    __done[m.id] = true;",
-    "    self.postMessage({ type: \"result\", id: m.id, ok: false, error: String((err && err.message) || err) });",
+    "    self.postMessage({ type: \"result\", id: m.id, ok: false, error: String((err && err.message) || err), fetched: __fetched }); /* v51 */",
     "  }",
     "};",
     "self.postMessage({ type: \"ready\" });"
   ].join("\n");
   var worker = null, seq = 0, pending = {}, ready = false, readyWaiters = [];
-  var lastCaptured = {}, lastVars = null, lastItems = null, lastRefresh = false, lastConfig = null; /* v36 P3 */
+  var lastCaptured = {}, lastVars = null, lastItems = null, lastRefresh = false, lastConfig = null, lastFetched = null; /* v36 P3；v51：lastFetched（Worker 取数记录）。 */
   function ensure() {
     if (worker) return worker;
     var blob = new Blob([WORKER_SRC + "\nvar Packages = (" + __v36PackagesShim.toString() + ")();\nvar md5 = (" + __v47md5hex.toString() + ");\nvar __dom47 = (" + __v47DomShim.toString() + ")();\nvar parseDomForArray = __dom47.parseDomForArray;\nvar parseDomForHtml = __dom47.parseDomForHtml;\nvar pdfa = __dom47.parseDomForArray;\nvar pdfh = __dom47.parseDomForHtml;\nvar pd = __dom47.parseDomForHtml; /* v50：Hiker pdfa/pdfh/pd——pdfa 取数组，pdfh/pd 取首个（HTML 或属性值，与 parseDomForHtml 同款）。 */"], { type: "text/javascript" }); /* v36 P3：Packages 垫片（同步 AES-GCM）拼进 Worker。v47：md5 + parseDom 垫片同款拼入。 */
@@ -18994,6 +19054,8 @@ var HikerSandbox = (function () {
         delete pending[m.id];
         clearTimeout(pr.timer);
         if (m.ok) { lastCaptured = m.captured || {}; lastVars = m.vars || null; lastItems = m.items || null; lastRefresh = !!m.refresh; lastConfig = m.config || null; }
+        lastFetched = Array.isArray(m.fetched) ? m.fetched : null;
+        if (lastFetched && pr.logSrc) genLogWorkerFetched(pr.logSrc, lastFetched); /* v51：Worker 取数进日志（源字段 = 本次 run 的源）。 */
         if (m.ok) pr.resolve(m.value); else pr.reject(new Error(m.error || "沙箱执行失败"));
         return;
       }
@@ -19028,7 +19090,7 @@ var HikerSandbox = (function () {
     ensure();
     var id = ++seq;
     var ms = timeoutMs || 30000;
-    lastCaptured = {}; lastVars = null; lastItems = null; lastRefresh = false; lastConfig = null;
+    lastCaptured = {}; lastVars = null; lastItems = null; lastRefresh = false; lastConfig = null; lastFetched = null;
     return whenReady().then(function () {
       return new Promise(function (resolve, reject) {
         var timer = setTimeout(function () {
@@ -19036,7 +19098,7 @@ var HikerSandbox = (function () {
           terminate();
           reject(new Error("沙箱执行超时（" + ms + "ms），已终止"));
         }, ms);
-        pending[id] = { resolve: resolve, reject: reject, timer: timer };
+        pending[id] = { resolve: resolve, reject: reject, timer: timer, logSrc: (ctx && ctx._logSrc) || "" }; /* v51：本次 run 的源（Worker 取数记日志用）。 */
         worker.postMessage({ type: "run", id: id, code: code, vars: vars || {}, ctx: ctx || {} });
       });
     });
@@ -19052,7 +19114,8 @@ var HikerSandbox = (function () {
     lastVars: function () { return lastVars; },
     lastItems: function () { return lastItems; },
     lastRefresh: function () { return lastRefresh; },
-    lastConfig: function () { return lastConfig; } };
+    lastConfig: function () { return lastConfig; },
+    lastFetched: function () { return lastFetched; } }; /* v51 */
 })();
 
 /* ---------------- 清单 ---------------- */
@@ -22434,6 +22497,8 @@ function cmsBoot() {
   if (sf) sf.addEventListener("submit", function (e) { e.preventDefault(); cmsLoadSearch($("cmsSearchInput").value); });
   var lt = $("logToggle");
   if (lt) lt.addEventListener("click", function () { cmsLogState.logOpen = !cmsLogState.logOpen; renderLog(); });
+  var lf = $("logFilterBtn"); /* v51：日志过滤切换（当前源/全部）。 */
+  if (lf) lf.addEventListener("click", function () { cmsLogState.logFilter = cmsLogState.logFilter === "all" ? "cur" : "all"; renderLog(); });
   var lc = $("logClear");
   if (lc) lc.addEventListener("click", function () { cmsLogState.logs = []; renderLog(); });
   var bd = $("btnBackDetail");
