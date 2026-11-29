@@ -498,7 +498,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 47;
+var PLUGIN_VERSION = 48;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14805,9 +14805,33 @@ function loadRuleCats() {
   }).catch(function () { /* 用内嵌分类，不报错 */ });
 }
 
+/* v48：请求头只认 Latin-1——fetch/XHR 遇全角等非 Latin-1 字符直接抛错
+   （规则 search_url 的 UA 里含全角；U+FF1B 时搜一次坏一次）。
+   全角 ASCII 先折成半角，其余非 Latin-1 字符去掉；名字与值都洗。通用。 */
+function genLatin1(s) {
+  var t = String(s == null ? "" : s);
+  var out = "";
+  for (var i = 0; i < t.length; i++) {
+    var c = t.charCodeAt(i);
+    if (c >= 0xFF01 && c <= 0xFF5E) out += String.fromCharCode(c - 0xFEE0);
+    else if (c === 0x3000) out += " ";
+    else if (c <= 0xFF) out += t.charAt(i);
+  }
+  return out;
+}
+function genSanitizeHeaders(headers) {
+  var out = {};
+  if (!headers) return out;
+  for (var k in headers) {
+    var nk = genLatin1(k).trim();
+    if (!nk) continue;
+    out[nk] = genLatin1(headers[k]);
+  }
+  return out;
+}
 function fetchText(url, opts) {
   opts = opts || {};
-  return fetch(url, { method: opts.method || "GET", headers: opts.headers || {}, body: opts.body, signal: opts.signal }).then(function (res) {
+  return fetch(url, { method: opts.method || "GET", headers: genSanitizeHeaders(opts.headers || {}), body: opts.body, signal: opts.signal }).then(function (res) {
     if (!res.ok) throw new Error("HTTP " + res.status);
     return res.text();
   });
@@ -17448,7 +17472,7 @@ function genOpenCard(srcId, card) {
         return genRunLazy(st, lcap, marker.base);
       }).then(function (v) { /* v47：lazyRule 算出的若是直播 JSON（{name, urls:[...]}）或直链地址，直接进播放器；推送地址只提示、不进推送页；其余（toast:// 等）走原来的刷新逻辑。 */
         var live = genParseLiveResult(v);
-        if (live) { genPlayLive(src, st, card, live); return; }
+        if (live) { genPlayLive(src, st, card, live, { srcId: src.id, capKey: "LAZY:" + marker.id, base: marker.base }); return; }
         if (typeof v === "string" && v.indexOf("hiker://page/push?") === 0) { showToast("推送页暂不支持，先直接看直播"); return; }
         if (typeof v === "string" && v.indexOf("toast://") === 0) showToast(v.slice(8) || "");
         if (HikerSandbox.lastRefresh()) genLoadCategory(srcId, st.nav || (st.cats[0] && st.cats[0].k) || "", st.page || 1, false);
@@ -17546,12 +17570,51 @@ function genLiveHlsTwin(u) {
   return hls === s ? "" : hls;
 }
 /* v47：播一条直播（单集详情，不进详情页，直接进播放器）。 */
-function genPlayLive(src, st, card, live) {
+/* v48：liveRetry 记下取流的 lazyRule（源 + 捕获 key + 基地址），供 HLS 清单
+   失败时重取一次新地址；liveRetried 只试一次。 */
+function genPlayLive(src, st, card, live, retry) {
   var raw = live.urls[0];
   var play = genLiveHlsTwin(raw) || raw;
   var title = live.name || (card && card.title) || "直播";
-  currentDetail = { title: title, cover: live.pic || (card && card.cover) || "", intro: "", episodes: [{ num: 1, url: play, seconds: 0 }], generic: true, genSrc: src.id, genRef: (card && card.ref) || "", live: true };
+  currentDetail = { title: title, cover: live.pic || (card && card.cover) || "", intro: "", episodes: [{ num: 1, url: play, seconds: 0 }], generic: true, genSrc: src.id, genRef: (card && card.ref) || "", live: true, liveRetry: retry || null, liveRetried: false };
   playEpisode(0);
+}
+/* v48：直播 HLS 清单失败时重取一次新地址（签名地址可能已失效）。
+   只对 live 集、只试一次；重取失败或没算出地址时返回 false，由调用方报原错。 */
+function genRetryLiveOnce(token) {
+  var d = player.detail;
+  if (!d || !d.live || !d.liveRetry || d.liveRetried) return false;
+  var src = findSource(d.liveRetry.srcId);
+  if (!src) return false;
+  var st = genStateFor(src);
+  var cap = (st.captured || {})[d.liveRetry.capKey];
+  if (!cap || !cap.src) return false;
+  d.liveRetried = true;
+  player.loadState = "地址失效，重取新地址…";
+  player.playError = "";
+  renderCenter();
+  genRunLazy(st, cap, d.liveRetry.base || "").then(function (v) {
+    if (token !== player.loadToken) return;
+    var live = genParseLiveResult(v);
+    if (!live) {
+      player.loadState = "";
+      player.playError = "HLS 播失败（地址已失效，重取新地址也没算出播址，该主播可能已下播）。";
+      pushLog({ label: "播放·直播重取失败", url: (d.episodes[0] && d.episodes[0].url) || "", ok: false, detail: player.playError, ms: 0 });
+      renderCenter();
+      return;
+    }
+    var play = genLiveHlsTwin(live.urls[0]) || live.urls[0];
+    d.episodes[0].url = play;
+    player.sources = [play];
+    player.srcIdx = 0;
+    cmsLoadHls(play, token);
+  }).catch(function (e) {
+    if (token !== player.loadToken) return;
+    player.loadState = "";
+    player.playError = "HLS 播失败（地址已失效，重取新地址失败：" + (e instanceof Error ? e.message : String(e)) + "）。";
+    renderCenter();
+  });
+  return true;
 }
 function genExtractMediaUrl(s) {
   var m = String(s || "").match(/https?:\/\/[^\s"'<>\r\n]*?\.(mp4|m3u8|mov|mkv|webm)(\?[^\s"'<>\r\n]*)?/i);
@@ -18614,12 +18677,23 @@ var HikerSandbox = (function () {
     "  }",
     "  return { url: s.slice(0, i1), opts: opts };",
     "}",
+    "function __latin1(s) { /* v48：请求头只认 Latin-1——全角 ASCII 先折半角，其余非 Latin-1 字符去掉（与主线程 genLatin1 同款）。 */",
+    "  var t = String(s == null ? \"\" : s);",
+    "  var out = \"\";",
+    "  for (var i = 0; i < t.length; i++) {",
+    "    var c = t.charCodeAt(i);",
+    "    if (c >= 0xFF01 && c <= 0xFF5E) out += String.fromCharCode(c - 0xFEE0);",
+    "    else if (c === 0x3000) out += \" \";",
+    "    else if (c <= 0xFF) out += t.charAt(i);",
+    "  }",
+    "  return out;",
+    "}",
     "function __syncXhr(method, url, headers, body) { /* v36 P3：Worker 里同步 XHR（主线程禁同步、Worker 允许）。v47：返回 {text, url, headers}（url 是最终地址 responseURL，供 withHeaders 取 location）。 */",
     "  var xhr = new XMLHttpRequest();",
     "  xhr.open(method, url, false);",
     "  xhr.timeout = 25000;",
     "  var k;",
-    "  for (k in headers) { try { xhr.setRequestHeader(k, String(headers[k])); } catch (e) {} }",
+    "  for (k in headers) { try { xhr.setRequestHeader(__latin1(k), __latin1(headers[k])); } catch (e) {} }",
     "  try { xhr.send(body == null ? null : body); } catch (e) { throw new Error(\"取数失败：\" + (e.message || String(e))); }",
     "  if (xhr.status === 0) throw new Error(\"取数失败：网络错误或跨域被拦（\" + String(url).slice(0, 80) + \")\");",
     "  if (xhr.status < 200 || xhr.status >= 300) throw new Error(\"HTTP \" + xhr.status);",
@@ -19249,9 +19323,16 @@ function cmsLoadHls(url, token) {
     hls.on(HlsCtor.Events.ERROR, function (_ev, data) {
       if (token !== player.loadToken) return;
       if (!data || !data.fatal) return;
+      /* v48：直播清单类失败（地址可能已失效）先重取一次新地址；只试一次，
+         重取后仍失败才报错（附注）。非清单失败（解码等）直接报错。 */
+      var det = data.details || "";
+      var httpCode = (data.response && data.response.code) || 0;
+      var addrFail = det === "manifestLoadError" || det === "levelLoadError" || det === "manifestParsingError" || httpCode === 403 || httpCode === 404;
+      if (addrFail && player.detail && player.detail.live && genRetryLiveOnce(token)) return;
       player.loadState = "";
-      var code = (data.response && data.response.code) ? ("，HTTP " + data.response.code) : "";
-      var msg = "HLS 播失败（" + (data.details || data.type || "error") + code + "），地址可能已失效或被 CDN 拦截。";
+      var code = httpCode ? ("，HTTP " + httpCode) : "";
+      var msg = "HLS 播失败（" + (det || data.type || "error") + code + "），地址可能已失效或被 CDN 拦截。";
+      if (player.detail && player.detail.live && player.detail.liveRetried) msg += "（已重取一次新地址仍失败，该主播可能已下播）";
       player.playError = msg;
       pushLog({ label: "播放·HLS 失败", url: url, ok: false, detail: msg, ms: 0 });
       renderCenter();
