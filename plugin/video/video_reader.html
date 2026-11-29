@@ -498,7 +498,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 52;
+var PLUGIN_VERSION = 53;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14833,6 +14833,7 @@ function fetchText(url, opts) {
   opts = opts || {};
   var init = { method: opts.method || "GET", headers: genSanitizeHeaders(opts.headers || {}), body: opts.body, signal: opts.signal };
   if (opts.referrerPolicy) init.referrerPolicy = opts.referrerPolicy; /* v52：调用方显式给的 referrerPolicy 才带上（其它调用方行为不变）。 */
+  if (opts.credentials) init.credentials = opts.credentials; /* v53：调用方显式给的 credentials 才带上（跨域发存 Cookie 用）。 */
   return fetch(url, init).then(function (res) {
     if (!res.ok) throw new Error("HTTP " + res.status);
     return res.text();
@@ -14891,13 +14892,19 @@ function serializeGenBody(body, headers) {
   }
   return String(body);
 }
-/* v52：规则地址的主线程取数（genRunJs/genRunLazy 预取 + Worker fetch 桥）一律 referrerPolicy "unsafe-url"。
-   手机上的阅读器上下文不发 Referer（加载上下文的 no-referrer 策略），认 Referer 的站（如醉色：
-   任意非空 Referer 都放行、空 Referer 回 2434 字节门页）就恒回门页、列表 0 卡，且预取“成功”
-   拿到门页、日志无报错、查无可查（v51 手机实测 4 条 HTTP 200 · 2434 字符）。unsafe-url 强制发页面
-   自身完整地址当 Referer、覆盖文档策略（no-referrer 页实测：仍发 Referer、门页变真列表 33594 字节）；
-   单写 referrer 选项的跨域值会被浏览器忽略（见 defaultFetchRange 注释 + 实测），所以靠 policy、
-   不靠 referrer 值。只影响 sandboxFetchText 的三处调用；星芽/CMS/红果/酷短走 fetchText 直调、不受影响。 */
+/* v53：规则地址的主线程取数（genRunJs/genRunLazy 预取 + Worker fetch 桥）——进门 Cookie，对齐海阔。
+   门只认 Referer 或入门 Cookie ff_entry（二选一；curl 实测：无 Referer+有 Cookie → 真列表 36381 字节，
+   无 Referer+无 Cookie → 门页 2468 字节；首响 Set-Cookie ff_entry，点“立即进入”即立 Cookie、再取
+   即真列表——这就是用户说的“重定向”（进门流程），不是代理问题，也不是 http 302（https 列表全程 0 跳）。
+   海阔是原生 OkHttp + 常驻 CookieJar，首取立 Cookie、后续每次取数都带 Cookie；浏览器 fetch 默认
+   credentials "same-origin"，跨域取数既不发 Cookie、也不存 Set-Cookie，所以插件每次都是全新请求、
+   恒拿门页。修法（通用）：一律 credentials "include"（发存 Cookie），且每 host 首取双取一次——首取
+   拿门页并立 Cookie、次取带 Cookie 拿真列表；同 host 后续只取一次。只影响 sandboxFetchText 的三处
+   调用；星芽/CMS/红果/酷短走 fetchText 直调、不受影响。v52 的 referrerPolicy unsafe-url 保留
+   （正常源上下文仍有用；不透明源文档里它发不出 Referer，见 v53 探针——这就是 v52 在手机上失效的原因）。
+   注意：沙箱不透明上下文里第三方 Cookie 亦被拦，credentials:include 在沙箱复现不了手机效果，
+   手机实测是唯一裁决。 */
+var __enteredHosts = {}; /* v53：本会话已进过门的 host（首取已双取立 Cookie，免重复双取）。 */
 function sandboxFetchText(url, opts) {
   opts = opts || {};
   var parsed;
@@ -14916,14 +14923,24 @@ function sandboxFetchText(url, opts) {
     ctrl = new AbortController();
     timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, ms);
   }
-  return fetchText(parsed.url, { method: method, headers: headers, body: bodyText, signal: ctrl ? ctrl.signal : undefined, logSrc: opts.logSrc, referrerPolicy: "unsafe-url" }).then(function (t) { /* v51：logSrc 透传给 fetchText 包装层（日志源字段用）。v52：referrerPolicy unsafe-url（见上）。 */
-    if (timer) clearTimeout(timer);
-    return t;
-  }).catch(function (e) {
+  var host = ""; /* v53：进门双取只针对 GET + http(s)；POST 不双取（防重复副作用），非 http(s) 不双取。 */
+  try { if (/^https?:\/\//i.test(parsed.url)) host = new URL(parsed.url).hostname; } catch (e) {}
+  var doFetch = function () { /* v53：credentials include（发存 Cookie，对齐海阔 CookieJar）。 */
+    return fetchText(parsed.url, { method: method, headers: headers, body: bodyText, signal: ctrl ? ctrl.signal : undefined, logSrc: opts.logSrc, referrerPolicy: "unsafe-url", credentials: "include" });
+  };
+  var done = function (t) { if (timer) clearTimeout(timer); return t; };
+  var fail = function (e) {
     if (timer) clearTimeout(timer);
     if (e && e.name === "AbortError") throw new Error("取数超时（" + ms + "ms）：" + parsed.url);
     throw e;
-  });
+  };
+  return doFetch().then(function (t) { /* v51：logSrc 透传给 fetchText 包装层（日志源字段用）。v52：referrerPolicy unsafe-url（见上）。 */
+    if (method === "GET" && host && !__enteredHosts[host]) {
+      __enteredHosts[host] = true;
+      return doFetch().then(function (t2) { return done(t2); }, function () { return done(t); });
+    }
+    return done(t);
+  }).catch(fail);
 }
 
 function ensureLogin() {
@@ -18848,6 +18865,7 @@ var HikerSandbox = (function () {
     "function __syncXhr(method, url, headers, body) { /* v36 P3：Worker 里同步 XHR（主线程禁同步、Worker 允许）。v47：返回 {text, url, headers}（url 是最终地址 responseURL，供 withHeaders 取 location）。 */",
     "  var xhr = new XMLHttpRequest();",
     "  xhr.open(method, url, false);",
+    "  xhr.withCredentials = true; /* v53：Worker 同步 XHR 也带 Cookie（对齐海阔 CookieJar；预取表未命中时规则直取仍进得了门）。 */",
     "  xhr.timeout = 25000;",
     "  var k;",
     "  for (k in headers) { try { xhr.setRequestHeader(__latin1(k), __latin1(headers[k])); } catch (e) {} }",
