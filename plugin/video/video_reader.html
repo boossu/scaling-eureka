@@ -113,8 +113,10 @@ img{display:block}
 #nativeVideo,#fbCanvas{max-height:100%;max-width:100%;object-fit:contain}
 #fbCanvas{width:100%;height:100%}
 /* v9 铺满：fit-cover 时两个后端都走 object-fit: cover（裁边铺满），再点回 contain。 */
+/* v34 横屏铺满：只横向拉伸（applyFillStretch 按实测宽高算 scaleX/scaleY，宽铺满、高不动）；竖屏仍走 cover。fit-stretch-x 是标记 class，拉伸量走内联 transform。 */
 #playerWrap.fit-cover #nativeVideo{width:100%;height:100%;object-fit:cover}
 #playerWrap.fit-cover #fbCanvas{object-fit:cover}
+#playerWrap.fit-stretch-x #nativeVideo, #playerWrap.fit-stretch-x #fbCanvas{object-fit:contain}
 #btnFill.on{background:var(--accent-dim);color:#fca5a5;box-shadow:inset 0 0 0 1px var(--accent)}
 .player-top{pointer-events:none;position:absolute;inset:0 0 auto 0;z-index:10;display:flex;align-items:center;justify-content:space-between;gap:8px;background:linear-gradient(to bottom,rgba(0,0,0,.7),transparent);padding:8px 12px 24px;transition:opacity .3s}
 .player-bottom{position:absolute;inset:auto 0 0 0;z-index:10;background:linear-gradient(to top,rgba(0,0,0,.75),transparent);padding:32px 8px 8px;transition:opacity .3s}
@@ -467,7 +469,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 33;
+var PLUGIN_VERSION = 34;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -15041,7 +15043,10 @@ function maybeAutoPlayFirst() {
   if ($("viewDetail").classList.contains("hidden")) return; /* 用户已离开详情页 */
   if (!$("viewPlayer").classList.contains("hidden")) return; /* 播放器已开 */
   lastAutoPlayDetail = d;
-  playEpisode(0, { noFullscreen: true });
+  /* v34：详情页自动播直接进全屏（方向按视频宽高比：initialOrientation +
+     loadedmetadata 纠正；竖片竖全屏、横片横全屏）。无手势时全屏请求可能
+     被拒，enterFullscreen 有 fake 全屏兜底，不弹错。 */
+  playEpisode(0);
 }
 
 /* ---------------- 播放器 ---------------- */
@@ -15089,6 +15094,7 @@ function applyFsClass() {
   var cr = isCssRotate();
   w.classList.toggle("css-rotate", cr);
   w.setAttribute("data-css-rotate", cr ? "1" : "0");
+  applyFillStretch();
 }
 /* v3 全屏通知（给 APK v482 用）：进/出全屏时同时发两个信号，都有存在性守卫；
    桥方法不存在时不报错、顶栏保持旧行为（v3 可能先于 v482 到手机）。
@@ -15195,6 +15201,7 @@ function setMode(m) {
   E.badge.textContent = m === "fallback" ? "WASM 软解" : "原生播放";
   E.video.classList.toggle("hidden", m !== "native");
   E.canvas.classList.toggle("hidden", m !== "fallback");
+  applyFillStretch();
 }
 function setOrientation(o) {
   player.orientation = o;
@@ -15203,14 +15210,50 @@ function setOrientation(o) {
   $("btnRotate").title = o === "portrait" ? "切横屏" : "切竖屏";
   applyFsClass();
 }
-/* v9：铺满切换——#playerWrap 上挂 fit-cover class，两个后端（原生 video 与
-   WASM 软解 canvas）都走 object-fit: cover；再点回 contain。 */
+/* v34：铺满切换——横屏只横向拉伸（applyFillStretch：按实测宽高算 scaleX/
+   scaleY，宽铺满、高不动）；竖屏仍走 object-fit: cover 裁边铺满。
+   两个后端（原生 video 与 WASM 软解 canvas）同一套；再点回 contain。 */
 function setFill(on) {
   player.fill = !!on;
-  var w = $("playerWrap");
-  if (w) w.classList.toggle("fit-cover", player.fill);
   var b = $("btnFill");
   if (b) { b.classList.toggle("on", player.fill); b.setAttribute("aria-pressed", player.fill ? "true" : "false"); }
+  applyFillStretch();
+}
+/* v34 横向拉伸：只在横屏方向生效。按舞台实测宽高与视频真实宽高算
+   contain 下的渲染尺寸，拉伸因子 k = 视觉宽 / 渲染宽（>1.01 才拉，不缩小）；
+   真横屏拉 local X（scaleX），css-rotate（竖屏机身假横屏）拉 local Y
+   （scaleY，旋 90° 后正好是视觉横向）。竖屏、未开铺满、无真实宽高时
+   不拉伸。方向/全屏/尺寸/后端变化时由 applyFsClass、setMode、
+   loadedmetadata、首帧重新算。 */
+function applyFillStretch() {
+  var w = $("playerWrap");
+  var vEl = $("nativeVideo"), cEl = $("fbCanvas");
+  if (w) {
+    w.classList.toggle("fit-cover", !!(player.fill && player.orientation !== "landscape"));
+    w.classList.toggle("fit-stretch-x", !!(player.fill && player.orientation === "landscape"));
+  }
+  if (vEl) vEl.style.transform = "";
+  if (cEl) cEl.style.transform = "";
+  if (!player.fill || player.orientation !== "landscape" || !w) return;
+  var el = player.mode === "fallback" ? cEl : vEl;
+  if (!el) return;
+  var iw, ih;
+  if (player.mode === "fallback") { iw = el.width; ih = el.height; }
+  else { iw = el.videoWidth; ih = el.videoHeight; }
+  if (!iw || !ih) return;
+  var st = $("playerStage");
+  var boxW = st ? st.clientWidth : 0, boxH = st ? st.clientHeight : 0;
+  if (!boxW || !boxH) return;
+  var sc = Math.min(boxW / iw, boxH / ih);
+  if (!(sc > 0)) return;
+  var rW = iw * sc, rH = ih * sc;
+  var rot = isCssRotate();
+  var visContentW = rot ? rH : rW;
+  var visBoxW = rot ? boxH : boxW;
+  var k = visBoxW / visContentW;
+  if (!(k > 1.01) || !isFinite(k)) return;
+  el.style.transformOrigin = "center center";
+  el.style.transform = (rot ? "scaleY(" : "scaleX(") + k.toFixed(3) + ")";
 }
 function setAudioStatus(s) {
   player.audioStatus = s;
@@ -15562,7 +15605,7 @@ function playEpisode(index, opts) {
   $("epSheet").classList.add("hidden");
   showView("player");
   /* 点集数 = 立即播 + 全屏（手势窗口内先把全屏要下来）。换集不掉出全屏。 */
-  if (!opts || !opts.noFullscreen) enterFullscreen(o); /* v30：详情页自动播第 1 集时不抢全屏（无手势），只开浮层 */
+  if (!opts || !opts.noFullscreen) enterFullscreen(o); /* v34：详情页自动播也进全屏（v30 的 noFullscreen 跳过已取消）；方向按视频宽高比 */
   player.fbEvents = {
     onState: function (s, detailMsg) {
       if (token !== player.loadToken) return;
@@ -15588,6 +15631,7 @@ function playEpisode(index, opts) {
          不许盖住已在播的画面）。 */
       player.playError = "";
       player.loadState = "";
+      applyFillStretch();
       renderCenter();
     },
     onError: function (msg) {
@@ -15804,6 +15848,7 @@ function bindPlayer() {
         if (isFs()) lockOrientation(want);
       }
     }
+    applyFillStretch();
     renderBottom();
   });
   E.video.addEventListener("pause", function () { setPlaying(false); });
