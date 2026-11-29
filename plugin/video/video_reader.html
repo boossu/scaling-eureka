@@ -498,7 +498,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 49;
+var PLUGIN_VERSION = 50;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -16845,7 +16845,7 @@ function genStateFor(src) {
       src: src, cats: genCats(raw0), nav: "", page: 1, cards: [], hasMore: false,
       loading: false, error: "", isSearch: false, query: "", searchNote: "",
       vars: {}, captured: {}, entered: false,
-      items: genLoadItems(src.id), preRuleDone: false, preRulePromise: null /* v36 P3 */
+      items: genLoadItems(src.id), config: genLoadConfig(src.id), preRuleDone: false, preRulePromise: null /* v36 P3 */
     };
   }
   return genStates[src.id];
@@ -16946,6 +16946,21 @@ function genMarkerOf(url) {
   if (!m) return null;
   return { kind: m[1], id: m[2], base: u.replace(m[0], "") };
 }
+/* v50：相对地址按出它的列表页补成绝对地址（规则常回 /video/123 这类根相对 href；
+   不补则 lazyRule 的 request(input) 与预取都解析到插件页/Worker 上、取不到数）。
+   只动相对地址；绝对地址、hiker://、toast:// 与 [RULE:n]/[LAZY:n] 标记原样保留。 */
+function genAbsUrl(ref, base) {
+  var u = String(ref || "");
+  if (!u || !base) return u;
+  var mk = genMarkerOf(u);
+  var core = mk ? mk.base : u;
+  if (/^(https?:\/\/|hiker:\/\/|toast:\/\/|javascript:|data:|#)/i.test(core) || core.indexOf("@") === 0) return u;
+  try {
+    var abs = new URL(core, String(base)).toString();
+    if (mk) return abs + "[" + mk.kind + ":" + mk.id + "]";
+    return abs;
+  } catch (e) { return u; }
+}
 /* 捕获的描述符按 kind:id 存进 st.captured（rule 与 lazy 分开，id 跨 run
    单调唯一——列表 run 抓的 RULE 与子页 run 抓的 LAZY 不再互相覆盖）。 */
 function genMergeCaptured(st, lc) {
@@ -16972,6 +16987,24 @@ function genSaveItems(srcId, items) {
   try {
     if (typeof window.localStorage === "undefined") return;
     window.localStorage.setItem(genItemsKey(srcId), JSON.stringify(items || {}));
+  } catch (e) {}
+}
+/* v50：通用源的 config（initConfig 写入，如 host）。按源隔离，存 localStorage，
+   键 genConfig:<srcId>，与 genItems:<srcId> 同款；存储不可用时只存内存。 */
+function genConfigKey(srcId) { return "genConfig:" + srcId; }
+function genLoadConfig(srcId) {
+  try {
+    if (typeof window.localStorage === "undefined") return {};
+    var s = window.localStorage.getItem(genConfigKey(srcId));
+    if (!s) return {};
+    var o = JSON.parse(s);
+    return (o && typeof o === "object") ? o : {};
+  } catch (e) { return {}; }
+}
+function genSaveConfig(srcId, config) {
+  try {
+    if (typeof window.localStorage === "undefined") return;
+    window.localStorage.setItem(genConfigKey(srcId), JSON.stringify(config || {}));
   } catch (e) {}
 }
 /* v36 P3：从 hiker://empty?vid=123#... 这类地址里取查询参数（供 pages 用）。 */
@@ -17051,12 +17084,14 @@ function genRunPreRule(st, code) {
   var rc = genRuleCtx(st);
   return HikerSandbox.run(code, st.vars, 30000, {
     MY_URL: "", MY_PAGE: 1, KEY: "", resCode: "", MY_RULE: rc.MY_RULE, MY_KEY: "", pages: rc.pages,
-    items: st.items || {}, params: {}
+    items: st.items || {}, config: st.config || {}, params: {}
   }).then(function () {
     var lv = HikerSandbox.lastVars();
     if (lv) st.vars = lv;
     var li = HikerSandbox.lastItems();
     if (li) { st.items = li; genSaveItems(st.src.id, li); }
+    var lcfg = HikerSandbox.lastConfig();
+    if (lcfg) { st.config = lcfg; genSaveConfig(st.src.id, lcfg); } /* v50：preRule 的 initConfig 写回 */
     var lc = HikerSandbox.lastCaptured();
     if (lc) genMergeCaptured(st, lc);
   });
@@ -17092,13 +17127,15 @@ function genRunJs(st, code, ctx) {
     return HikerSandbox.run(code, st.vars, 30000, {
       MY_URL: url, MY_PAGE: ctx.page || 1, KEY: ctx.key || "", resCode: resCode,
       MY_RULE: rc.MY_RULE, MY_KEY: ctx.key || "", pages: rc.pages,
-      items: st.items || {}, params: ctx.params || {}
+      items: st.items || {}, config: st.config || {}, params: ctx.params || {}
     });
   }).then(function (value) {
     var lv = HikerSandbox.lastVars();
     if (lv) st.vars = lv;
     var li = HikerSandbox.lastItems();
     if (li) { st.items = li; genSaveItems(st.src.id, li); }
+    var lcfg = HikerSandbox.lastConfig();
+    if (lcfg) { st.config = lcfg; genSaveConfig(st.src.id, lcfg); } /* v50：run 里的 initConfig 写回 */
     var lc = HikerSandbox.lastCaptured();
     if (lc) genMergeCaptured(st, lc);
     if (value === null || value === undefined) {
@@ -17140,7 +17177,7 @@ function genLoadCategory(srcId, classKey, page, append) {
     return genRunJs(st, js.code, { url: url, page: page, key: "" });
   }).then(function (value) {
     var cards = [];
-    for (var j = 0; j < value.length; j++) { var c = genNormCard(value[j]); if (c) cards.push(c); }
+    for (var j = 0; j < value.length; j++) { var vo50 = value[j]; if (vo50 && typeof vo50 === "object" && vo50.col_type === "input") continue; /* v50：规则自带的搜索输入项不渲染成卡——插件自有搜索框（有 search_url + searchFind 时显示）已覆盖它。 */ var c = genNormCard(vo50); if (c) { c.ref = genAbsUrl(c.ref, url); cards.push(c); } }
     /* v43：规则只在第 1 页发筛选 chips，第 2 页起只回列表；重取替换
        （append=false，如规则自带“下一页”/refreshPage）时，新响应里没有筛选
        chips 就把上一次的 chips 留在列表顶部，类别不消失。追加时旧 chips 本来
@@ -17201,7 +17238,7 @@ function genLoadSearch(srcId, query) {
     return genRunJs(st, js.code, { url: url, page: 1, key: q });
   }).then(function (value) {
     var cards = [];
-    for (var j = 0; j < value.length; j++) { var c = genNormCard(value[j]); if (c) cards.push(c); }
+    for (var j = 0; j < value.length; j++) { var vo50 = value[j]; if (vo50 && typeof vo50 === "object" && vo50.col_type === "input") continue; /* v50：规则自带的搜索输入项不渲染成卡——插件自有搜索框（有 search_url + searchFind 时显示）已覆盖它。 */ var c = genNormCard(vo50); if (c) { c.ref = genAbsUrl(c.ref, url); cards.push(c); } }
     st.cards = cards; st.hasMore = false; st.loading = false; st.error = "";
     st.searchNote = cards.length === 0 ? ("搜「" + q + "」没有结果（站方就是这么匹配的，换个剧名试试）") : "";
     /* v43：过期加载回调不抢渲染（同 genLoadCategory）。 */
@@ -17495,13 +17532,15 @@ function genOpenCard(srcId, card) {
       return HikerSandbox.run(ilr, st.vars, 30000, {
         MY_URL: "", MY_PAGE: 1, KEY: "", input: "", resCode: "", syncFetch: {},
         MY_RULE: rc7.MY_RULE, MY_KEY: "", pages: rc7.pages,
-        items: st.items || {}, params: {}
+        items: st.items || {}, config: st.config || {}, params: {}
       });
     }).then(function (v) {
       var lv7 = HikerSandbox.lastVars();
       if (lv7) st.vars = lv7;
       var li7 = HikerSandbox.lastItems();
       if (li7) { st.items = li7; genSaveItems(st.src.id, li7); }
+      var lcfg7 = HikerSandbox.lastConfig();
+      if (lcfg7) { st.config = lcfg7; genSaveConfig(st.src.id, lcfg7); } /* v50 */
       if (typeof v === "string" && v.indexOf("toast://") === 0) showToast(v.slice(8) || "已切换");
       if (HikerSandbox.lastRefresh()) genLoadCategory(srcId, st.nav || (st.cats[0] && st.cats[0].k) || "", st.page || 1, false);
     }).catch(function (e) {
@@ -17635,12 +17674,14 @@ function genRunLazy(st, cap, baseUrl) {
     return HikerSandbox.run(genInvokeCapSrc(cap), st.vars, 30000, {
       MY_URL: "", MY_PAGE: 1, KEY: "", input: (cap && cap.sel) || "", resCode: "", syncFetch: {}, /* v47：$(x).lazyRule 的 input 就是 x（Hiker 语义），裸 [LAZY:n] 卡靠它取房间号；有基地址的集数路不受影响（另分支）。 */
       MY_RULE: rc.MY_RULE, MY_KEY: "", pages: rc.pages,
-      items: st.items || {}, params: {}
+      items: st.items || {}, config: st.config || {}, params: {}
     }).then(function (value) {
       var lv0 = HikerSandbox.lastVars();
       if (lv0) st.vars = lv0;
       var li0 = HikerSandbox.lastItems();
       if (li0) { st.items = li0; genSaveItems(st.src.id, li0); }
+      var lcfg0 = HikerSandbox.lastConfig();
+      if (lcfg0) { st.config = lcfg0; genSaveConfig(st.src.id, lcfg0); } /* v50 */
       var lc0 = HikerSandbox.lastCaptured();
       if (lc0) genMergeCaptured(st, lc0);
       if (typeof value !== "string" || !value.trim()) {
@@ -17660,12 +17701,14 @@ function genRunLazy(st, cap, baseUrl) {
     return HikerSandbox.run(genInvokeCapSrc(cap), st.vars, 30000, {
       MY_URL: baseUrl, MY_PAGE: 1, KEY: "", input: baseUrl, resCode: pre.text, syncFetch: syncFetch,
       MY_RULE: rc.MY_RULE, MY_KEY: "", pages: rc.pages,
-      items: st.items || {}, params: genParamsOf(baseUrl)
+      items: st.items || {}, config: st.config || {}, params: genParamsOf(baseUrl)
     }).then(function (value) {
       var lv = HikerSandbox.lastVars();
       if (lv) st.vars = lv;
       var li = HikerSandbox.lastItems();
       if (li) { st.items = li; genSaveItems(st.src.id, li); }
+      var lcfg = HikerSandbox.lastConfig();
+      if (lcfg) { st.config = lcfg; genSaveConfig(st.src.id, lcfg); } /* v50 */
       var lc = HikerSandbox.lastCaptured();
       if (lc) genMergeCaptured(st, lc);
       if (typeof value !== "string" || !value.trim()) {
@@ -18288,33 +18331,48 @@ function __v47DomShim() {
   function matchStep(node, step) {
     if (!node.tag || node.tag === "#root") return false;
     var s = step;
-    if (s === "*") return true;
-    var br = s.match(/^\[([^\]=]+)(?:=([^\]]+))?\]$/);
-    if (br) {
-      var av = node.attrs[br[1].toLowerCase()];
-      if (av === undefined) return false;
-      if (br[2] !== undefined) return av === br[2].replace(/^['"]|['"]$/g, "");
-      return true;
+    /* v50：:has(inner) 伪类——先剥掉它按基选择器匹配，再要求某后代匹配 inner（如 li:has(a) 只留含 <a> 的 li）。 */
+    var hasM = s.match(/:has\(([^()]*)\)\s*$/);
+    var hasSel = null;
+    if (hasM) { hasSel = hasM[1].trim(); s = s.slice(0, hasM.index).trim(); if (!s) s = "*"; }
+    var ok = false;
+    if (s === "*") ok = true;
+    else {
+      var br = s.match(/^\[([^\]=]+)(?:=([^\]]+))?\]$/);
+      if (br) {
+        var av = node.attrs[br[1].toLowerCase()];
+        if (av === undefined) return false;
+        ok = (br[2] === undefined) ? true : (av === br[2].replace(/^['"]|['"]$/g, ""));
+      } else {
+        var hash = s.indexOf("#");
+        var dot = s.indexOf(".");
+        var cut = s.length;
+        if (hash >= 0) cut = Math.min(cut, hash);
+        if (dot >= 0) cut = Math.min(cut, dot);
+        var tag = s.slice(0, cut);
+        var id = null, cls = null;
+        if (hash >= 0) id = s.slice(hash + 1).split(".")[0].split("[")[0];
+        if (dot >= 0) cls = s.slice(dot + 1).split("#")[0].split("[")[0];
+        if (tag && tag !== "*" && node.tag !== tag.toLowerCase()) return false;
+        if (id !== null && node.attrs.id !== id) return false;
+        if (cls !== null) {
+          var cl = (node.attrs["class"] || "").split(/\s+/);
+          if (cl.indexOf(cls) < 0) return false;
+        }
+        ok = true;
+      }
     }
-    var hash = s.indexOf("#");
-    var dot = s.indexOf(".");
-    var cut = s.length;
-    if (hash >= 0) cut = Math.min(cut, hash);
-    if (dot >= 0) cut = Math.min(cut, dot);
-    var tag = s.slice(0, cut);
-    var id = null, cls = null;
-    if (hash >= 0) id = s.slice(hash + 1).split(".")[0].split("[")[0];
-    if (dot >= 0) cls = s.slice(dot + 1).split("#")[0].split("[")[0];
-    if (tag && tag !== "*" && node.tag !== tag.toLowerCase()) return false;
-    if (id !== null && node.attrs.id !== id) return false;
-    if (cls !== null) {
-      var cl = (node.attrs["class"] || "").split(/\s+/);
-      if (cl.indexOf(cls) < 0) return false;
+    if (!ok) return false;
+    if (hasSel) {
+      var ds = descendants(node, []);
+      for (var hi = 0; hi < ds.length; hi++) if (matchStep(ds[hi], hasSel)) return true;
+      return false;
     }
     return true;
   }
   function isTerminal(step) {
     if (step === "Text") return "text";
+    if (step.indexOf(":has(") >= 0) return null; /* v50：带 :has() 的步是匹配步，不是裸词终点（否则 runChain 会把它当属性名）。 */
     if (step.charAt(0) === "." || step.charAt(0) === "#" || step.charAt(0) === "[" || step === "*") return null;
     return "word"; /* bare word: tag or attribute — decided by descendants (see runChain) */
   }
@@ -18606,6 +18664,7 @@ var HikerSandbox = (function () {
   var WORKER_SRC = [
     "\"use strict\";",
     "var __vars = {};",
+    "var __config = {}; /* v50：Hiker config（initConfig 写入，规则读 config.host 等；主线程按源隔离持久化）。 */",
     "var __pending = {};",
     "var __seq = 0;",
     "var __runId = 0;",
@@ -18774,6 +18833,13 @@ var HikerSandbox = (function () {
     "function getVar(k, d) { return (k in __vars) ? __vars[k] : (d === undefined ? \"\" : d); }",
     "function putVar(k, v) { __vars[k] = v; }",
     "function setVar(k, v) { __vars[k] = v; }",
+    "function initConfig(o) { /* v50：Hiker initConfig——对象合并进 __config（config 与 __config 是同一对象，规则随后读 config.host 即最新值）。 */",
+    "  if (o && typeof o === \"object\") { for (var k in o) { try { __config[k] = o[k]; } catch (e) {} } }",
+    "}",
+    "var config = __config; /* v50：Hiker config 全局。 */",
+    "function confirm(o) { /* v50：Hiker confirm——Worker 里无界面，只记控制台、不阻塞规则继续跑；confirm/cancel 回调（$.toString 串）不执行。 */",
+    "  try { console.log(\"[rule confirm]\", (o && o.title ? String(o.title) : \"\"), (o && o.content ? String(o.content) : \"\")); } catch (e) {}",
+    "}",
     "function getItem(k, d) { return (k in __items) ? __items[k] : (d === undefined ? \"\" : d); } /* v36 P3：Hiker 持久存储（主线程按源隔离、存 localStorage）。 */",
     "function setItem(k, v) { __items[k] = String(v); }",
     "function getMyVar(k, d) { return getVar(k, d); } /* v36 P3：与 getVar/putVar 同一个 vars 表。 */",
@@ -18785,7 +18851,7 @@ var HikerSandbox = (function () {
     "function setResult(v) {",
     "  if (__done[__runId]) return;",
     "  __done[__runId] = true;",
-    "  self.postMessage({ type: \"result\", id: __runId, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, refresh: __refresh });",
+    "  self.postMessage({ type: \"result\", id: __runId, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, config: __config, refresh: __refresh });",
     "}",
     "var PC_UA = \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36\"; /* v47：Hiker 桌面 UA 常量。注：User-Agent 是浏览器禁设头，setRequestHeader 会被静默忽略，实际发出的是浏览器默认 UA；这里只保证名字存在、规则不报错。 */",
     "var MOBILE_UA = \"Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36\"; /* v47：Hiker 移动 UA 常量（同 PC_UA 说明）。 */",
@@ -18849,6 +18915,9 @@ var HikerSandbox = (function () {
     "  } });",
     "}",
     "$.require = function (name) { return __requirePage(name); }; /* v49：Hiker $.require(name)——加载规则自有 pages 里的子页当模块（不走 $() 选择器）。 */",
+    "$.toString = function (fn, arg) { /* v50：Hiker $.toString(fn, arg)——函数源码 + 实参序列化成串（供搜索输入项 url 与 confirm 回调用；插件不执行它，只保证规则不报错、串里带上实参）。 */",
+    "  var src = \"\"; try { src = String(fn); } catch (e) {} var s = \"@toString:\" + src; if (arg !== undefined) { try { s += \"@arg:\" + JSON.stringify(arg); } catch (e) {} } return s;",
+    "};",
     "$.require = function (name) { return __requirePage(name); }; /* v49：Hiker $.require(name)——加载规则自有 pages 里的子页当模块（不走 $() 选择器）。 */",
     "self.onmessage = function (e) {",
     "  var m = e.data || {};",
@@ -18862,6 +18931,8 @@ var HikerSandbox = (function () {
     "  __runId = m.id;",
     "  __done[m.id] = false;",
     "  __vars = m.vars || {};",
+    "  for (var __ck in __config) delete __config[__ck]; /* v50：config 随 run 重置（与 __vars 同款，主线程经 ctx.config 传入）；不清会串源。对象本身不换，config 仍指向它。 */",
+    "  var __cfg0 = (m.ctx && m.ctx.config) || {}; for (var __ck2 in __cfg0) { try { __config[__ck2] = __cfg0[__ck2]; } catch (e) {} }",
     "  __items = (m.ctx && m.ctx.items) || {};",
     "  __params = (m.ctx && m.ctx.params) || {};",
     "  __refresh = false;",
@@ -18879,7 +18950,7 @@ var HikerSandbox = (function () {
     "      r.then(function (v) {",
     "        if (__done[m.id]) return;",
     "        __done[m.id] = true;",
-    "        self.postMessage({ type: \"result\", id: m.id, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, refresh: __refresh });",
+    "        self.postMessage({ type: \"result\", id: m.id, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, config: __config, refresh: __refresh });",
     "      }, function (err) {",
     "        if (__done[m.id]) return;",
     "        __done[m.id] = true;",
@@ -18887,7 +18958,7 @@ var HikerSandbox = (function () {
     "      });",
     "    } else if (!__done[m.id]) {",
     "      __done[m.id] = true;",
-    "      self.postMessage({ type: \"result\", id: m.id, ok: true, value: (r === undefined ? null : r), captured: __captured, vars: __vars, items: __items, refresh: __refresh });",
+    "      self.postMessage({ type: \"result\", id: m.id, ok: true, value: (r === undefined ? null : r), captured: __captured, vars: __vars, items: __items, config: __config, refresh: __refresh });",
     "    }",
     "  } catch (err) {",
     "    if (__done[m.id]) return;",
@@ -18898,10 +18969,10 @@ var HikerSandbox = (function () {
     "self.postMessage({ type: \"ready\" });"
   ].join("\n");
   var worker = null, seq = 0, pending = {}, ready = false, readyWaiters = [];
-  var lastCaptured = {}, lastVars = null, lastItems = null, lastRefresh = false; /* v36 P3 */
+  var lastCaptured = {}, lastVars = null, lastItems = null, lastRefresh = false, lastConfig = null; /* v36 P3 */
   function ensure() {
     if (worker) return worker;
-    var blob = new Blob([WORKER_SRC + "\nvar Packages = (" + __v36PackagesShim.toString() + ")();\nvar md5 = (" + __v47md5hex.toString() + ");\nvar __dom47 = (" + __v47DomShim.toString() + ")();\nvar parseDomForArray = __dom47.parseDomForArray;\nvar parseDomForHtml = __dom47.parseDomForHtml;"], { type: "text/javascript" }); /* v36 P3：Packages 垫片（同步 AES-GCM）拼进 Worker。v47：md5 + parseDom 垫片同款拼入。 */
+    var blob = new Blob([WORKER_SRC + "\nvar Packages = (" + __v36PackagesShim.toString() + ")();\nvar md5 = (" + __v47md5hex.toString() + ");\nvar __dom47 = (" + __v47DomShim.toString() + ")();\nvar parseDomForArray = __dom47.parseDomForArray;\nvar parseDomForHtml = __dom47.parseDomForHtml;\nvar pdfa = __dom47.parseDomForArray;\nvar pdfh = __dom47.parseDomForHtml;\nvar pd = __dom47.parseDomForHtml; /* v50：Hiker pdfa/pdfh/pd——pdfa 取数组，pdfh/pd 取首个（HTML 或属性值，与 parseDomForHtml 同款）。 */"], { type: "text/javascript" }); /* v36 P3：Packages 垫片（同步 AES-GCM）拼进 Worker。v47：md5 + parseDom 垫片同款拼入。 */
     worker = new Worker(URL.createObjectURL(blob));
     ready = false;
     worker.onmessage = function (e) {
@@ -18922,7 +18993,7 @@ var HikerSandbox = (function () {
         if (!pr) return;
         delete pending[m.id];
         clearTimeout(pr.timer);
-        if (m.ok) { lastCaptured = m.captured || {}; lastVars = m.vars || null; lastItems = m.items || null; lastRefresh = !!m.refresh; }
+        if (m.ok) { lastCaptured = m.captured || {}; lastVars = m.vars || null; lastItems = m.items || null; lastRefresh = !!m.refresh; lastConfig = m.config || null; }
         if (m.ok) pr.resolve(m.value); else pr.reject(new Error(m.error || "沙箱执行失败"));
         return;
       }
@@ -18957,7 +19028,7 @@ var HikerSandbox = (function () {
     ensure();
     var id = ++seq;
     var ms = timeoutMs || 30000;
-    lastCaptured = {}; lastVars = null; lastItems = null; lastRefresh = false;
+    lastCaptured = {}; lastVars = null; lastItems = null; lastRefresh = false; lastConfig = null;
     return whenReady().then(function () {
       return new Promise(function (resolve, reject) {
         var timer = setTimeout(function () {
@@ -18980,7 +19051,8 @@ var HikerSandbox = (function () {
     lastCaptured: function () { return lastCaptured; },
     lastVars: function () { return lastVars; },
     lastItems: function () { return lastItems; },
-    lastRefresh: function () { return lastRefresh; } };
+    lastRefresh: function () { return lastRefresh; },
+    lastConfig: function () { return lastConfig; } };
 })();
 
 /* ---------------- 清单 ---------------- */
