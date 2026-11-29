@@ -113,7 +113,7 @@ img{display:block}
 #nativeVideo,#fbCanvas{max-height:100%;max-width:100%;object-fit:contain}
 #fbCanvas{width:100%;height:100%}
 /* v9 铺满：fit-cover 时两个后端都走 object-fit: cover（裁边铺满），再点回 contain。 */
-/* v34 横屏铺满：只横向拉伸（applyFillStretch 按实测宽高算 scaleX/scaleY，宽铺满、高不动）；竖屏仍走 cover。fit-stretch-x 是标记 class，拉伸量走内联 transform。 */
+/* v34 横屏铺满：只横向拉伸（applyFillStretch 按实测宽高算 scaleX，横屏宽铺满、横屏高不动）；v35 修 rot 分支错轴（原 scaleY 且 k=1.0 无反应）。竖屏仍走 cover。fit-stretch-x 是标记 class，拉伸量走内联 transform。 */
 #playerWrap.fit-cover #nativeVideo{width:100%;height:100%;object-fit:cover}
 #playerWrap.fit-cover #fbCanvas{object-fit:cover}
 #playerWrap.fit-stretch-x #nativeVideo, #playerWrap.fit-stretch-x #fbCanvas{object-fit:contain}
@@ -469,7 +469,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 34;
+var PLUGIN_VERSION = 35;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -15210,8 +15210,8 @@ function setOrientation(o) {
   $("btnRotate").title = o === "portrait" ? "切横屏" : "切竖屏";
   applyFsClass();
 }
-/* v34：铺满切换——横屏只横向拉伸（applyFillStretch：按实测宽高算 scaleX/
-   scaleY，宽铺满、高不动）；竖屏仍走 object-fit: cover 裁边铺满。
+/* v34：铺满切换——横屏只横向拉伸（applyFillStretch：按实测宽高算 scaleX，
+   横屏宽铺满、横屏高不动）；竖屏仍走 object-fit: cover 裁边铺满。
    两个后端（原生 video 与 WASM 软解 canvas）同一套；再点回 contain。 */
 function setFill(on) {
   player.fill = !!on;
@@ -15219,12 +15219,13 @@ function setFill(on) {
   if (b) { b.classList.toggle("on", player.fill); b.setAttribute("aria-pressed", player.fill ? "true" : "false"); }
   applyFillStretch();
 }
-/* v34 横向拉伸：只在横屏方向生效。按舞台实测宽高与视频真实宽高算
-   contain 下的渲染尺寸，拉伸因子 k = 视觉宽 / 渲染宽（>1.01 才拉，不缩小）；
-   真横屏拉 local X（scaleX），css-rotate（竖屏机身假横屏）拉 local Y
-   （scaleY，旋 90° 后正好是视觉横向）。竖屏、未开铺满、无真实宽高时
-   不拉伸。方向/全屏/尺寸/后端变化时由 applyFsClass、setMode、
-   loadedmetadata、首帧重新算。 */
+/* v34 横向拉伸：只在横屏方向生效。按舞台实测宽与视频实测内容宽算
+   拉伸因子 k = 舞台宽 / 内容宽（>1.01 才拉，不缩小）；rot 与非 rot 都拉
+   local X（scaleX）——舞台 layout 宽即横屏宽（真横屏是视口宽；css-rotate
+   时舞台宽 100vh 是长边），视频 local X 旋 90° 后正好是横屏宽；横屏高
+   （local Y）不动。v35 修 rot 分支错轴（原拉 scaleY 且 k=1.0 无反应）。
+   竖屏、未开铺满、无真实宽高时不拉伸。方向/全屏/尺寸/后端变化时由
+   applyFsClass、setMode、loadedmetadata、首帧重新算。 */
 function applyFillStretch() {
   var w = $("playerWrap");
   var vEl = $("nativeVideo"), cEl = $("fbCanvas");
@@ -15244,16 +15245,21 @@ function applyFillStretch() {
   var st = $("playerStage");
   var boxW = st ? st.clientWidth : 0, boxH = st ? st.clientHeight : 0;
   if (!boxW || !boxH) return;
-  var sc = Math.min(boxW / iw, boxH / ih);
-  if (!(sc > 0)) return;
-  var rW = iw * sc, rH = ih * sc;
-  var rot = isCssRotate();
-  var visContentW = rot ? rH : rW;
-  var visBoxW = rot ? boxH : boxW;
-  var k = visBoxW / visContentW;
+  /* v35：横屏铺满只拉 local X（scaleX），rot 与非 rot 同理。舞台 layout 宽
+     boxW 就是横屏宽（真横屏是视口宽；css-rotate 时舞台宽 100vh 是长边），
+     视频 local X 旋 90° 后正好是横屏宽；横屏高（local Y）不动。v34 的 rot
+     分支算错了轴：k = boxH/rH，16:9 视频 contain 后 rH = boxH，k = 1.0
+     不满足 >1.01 直接 return，点按“没有反应”；且它拉 scaleY，拉的是横屏高。
+     k 的分母用元素实测内容宽 cW（object-fit:contain 下的 letterbox 宽），
+     不用理论 contain 宽 rW——<video> 按固有尺寸 capped、不放大，小视频的
+     盒子比 rW 窄，用 rW 会拉不满（如 320 宽只拉到 398）。 */
+  var eW = el.clientWidth, eH = el.clientHeight;
+  if (!eW || !eH) return;
+  var cW = Math.min(eW, eH * iw / ih);
+  var k = boxW / cW;
   if (!(k > 1.01) || !isFinite(k)) return;
   el.style.transformOrigin = "center center";
-  el.style.transform = (rot ? "scaleY(" : "scaleX(") + k.toFixed(3) + ")";
+  el.style.transform = "scaleX(" + k.toFixed(3) + ")";
 }
 function setAudioStatus(s) {
   player.audioStatus = s;
