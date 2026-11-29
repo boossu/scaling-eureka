@@ -498,7 +498,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 46;
+var PLUGIN_VERSION = 47;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14829,8 +14829,17 @@ function parseGenReqSuffix(raw) {
   var jsonPart = i2 >= 0 ? rest.slice(i2 + 1) : "";
   var opts = { method: meth.toUpperCase() };
   if (jsonPart) {
-    var j;
-    try { j = JSON.parse(jsonPart); } catch (e) { throw new Error("请求后缀 JSON 解析失败：" + (e.message || String(e))); }
+    var j = null, kvOk = false;
+    try { j = JSON.parse(jsonPart); } catch (e) { /* v47：Hiker 的 {K@V;K2@V2} 头写法（不是 JSON，如 search_url 的 {User-Agent@...}）——按首个 @ 分键值、; 分隔回落解析。 */
+      var jp = jsonPart.trim();
+      if (jp.charAt(0) === "{" && jp.charAt(jp.length - 1) === "}") {
+        var hdrs = {};
+        var parts = jp.slice(1, -1).split(";");
+        for (var hi = 0; hi < parts.length; hi++) { var at = parts[hi].indexOf("@"); if (at > 0) hdrs[parts[hi].slice(0, at).trim()] = parts[hi].slice(at + 1); }
+        if (Object.keys(hdrs).length > 0) { opts.headers = hdrs; kvOk = true; }
+      }
+      if (!kvOk) throw new Error("请求后缀 JSON 解析失败：" + (e.message || String(e)));
+    }
     if (j && typeof j === "object") {
       if (j.headers && typeof j.headers === "object") opts.headers = j.headers;
       if (j.body !== undefined) opts.body = j.body;
@@ -17437,7 +17446,11 @@ function genOpenCard(srcId, card) {
       if (!lcap || !lcap.src) { showToast("该卡的 lazyRule() 取数找不到了，请重新加载列表再点"); return; }
       genEnsurePreRule(src).then(function () {
         return genRunLazy(st, lcap, marker.base);
-      }).then(function () {
+      }).then(function (v) { /* v47：lazyRule 算出的若是直播 JSON（{name, urls:[...]}）或直链地址，直接进播放器；推送地址只提示、不进推送页；其余（toast:// 等）走原来的刷新逻辑。 */
+        var live = genParseLiveResult(v);
+        if (live) { genPlayLive(src, st, card, live); return; }
+        if (typeof v === "string" && v.indexOf("hiker://page/push?") === 0) { showToast("推送页暂不支持，先直接看直播"); return; }
+        if (typeof v === "string" && v.indexOf("toast://") === 0) showToast(v.slice(8) || "");
         if (HikerSandbox.lastRefresh()) genLoadCategory(srcId, st.nav || (st.cats[0] && st.cats[0].k) || "", st.page || 1, false);
       }).catch(function (e) {
         showToast("打开失败（" + src.title + "）：" + (e instanceof Error ? e.message : String(e)));
@@ -17445,6 +17458,27 @@ function genOpenCard(srcId, card) {
       return;
     }
     showToast("该卡地址是 lazyRule() 取址，P2 只在集数上支持");
+    return;
+  }
+  var ilr = genInlineLazyOf(card.ref || ""); /* v47：内联 @lazyRule=.js: 地址（分类/推送开关 chips）——在沙箱里跑这段代码，toast:// 返回值弹提示，refreshPage() 时重载列表。 */
+  if (ilr !== null) {
+    var rc7 = genRuleCtx(st);
+    genEnsurePreRule(src).then(function () {
+      return HikerSandbox.run(ilr, st.vars, 30000, {
+        MY_URL: "", MY_PAGE: 1, KEY: "", input: "", resCode: "", syncFetch: {},
+        MY_RULE: rc7.MY_RULE, MY_KEY: "", pages: rc7.pages,
+        items: st.items || {}, params: {}
+      });
+    }).then(function (v) {
+      var lv7 = HikerSandbox.lastVars();
+      if (lv7) st.vars = lv7;
+      var li7 = HikerSandbox.lastItems();
+      if (li7) { st.items = li7; genSaveItems(st.src.id, li7); }
+      if (typeof v === "string" && v.indexOf("toast://") === 0) showToast(v.slice(8) || "已切换");
+      if (HikerSandbox.lastRefresh()) genLoadCategory(srcId, st.nav || (st.cats[0] && st.cats[0].k) || "", st.page || 1, false);
+    }).catch(function (e) {
+      showToast("切换失败：" + (e instanceof Error ? e.message : String(e)));
+    });
     return;
   }
   var pgm = (card.ref || "").match(/^hiker:\/\/page\/([A-Za-z0-9_\-]+)/); /* v42：卡地址本身就是 hiker://page/<页>（如影视工厂的详情卡）——直接走 pages 子页。 */
@@ -17482,6 +17516,43 @@ function genOpenCard(srcId, card) {
    http(s) 媒体直链（mp4/m3u8 等）。规则返回的文本可能把地址和别的字段
    粘在一起（如服务端漏换行把 format=mp4 粘进地址），这里只认 http(s)
    开头、以媒体扩展名结尾的完整地址；提不到才报错。通用提取，不针对某个源。 */
+/* v47：Hiker 内联 lazyRule 地址（hiker://empty@lazyRule=.js:<code>）——规则把切换逻辑直接写进 URL 里
+   （如分类/推送开关 chips），不是 [LAZY:n] 捕获。返回代码串，无匹配返回 null。 */
+function genInlineLazyOf(url) {
+  var m = String(url || "").match(/@lazyRule=(?:\.js:)?([\s\S]*)$/);
+  return m ? m[1] : null;
+}
+/* v47：lazyRule 算出的直播结果解析。直播 JSON（Hiker 直播推送形态 {name, urls:[...]}）或媒体直链
+   （m3u8/flv/mp4…）返回 {name, urls, pic}；其余返回 null。 */
+function genParseLiveResult(v) {
+  if (typeof v !== "string") return null;
+  var t = v.trim();
+  if (t.charAt(0) === "{") {
+    try {
+      var o = JSON.parse(t);
+      if (o && Array.isArray(o.urls) && o.urls.length) return { name: o.name || "", urls: o.urls, pic: o.pic || "" };
+    } catch (e) {}
+  }
+  if (/^https?:\/\//i.test(t) && /\.(m3u8|flv|mp4|mov|mkv|webm)([?#]|$)/i.test(t)) return { name: "", urls: [t], pic: "" };
+  return null;
+}
+/* v47：FLV 直链的 HLS 孪生地址——getRealUrl 把 m3u8 转成 flv 时同时改了 host（hs.hls→hs.flv）与扩展名；
+   播之前按原路换回去（host .flv.→.hls.、扩展 .flv→.m3u8），走现有 HLS 路。实测：只换扩展名回 403，
+   host+扩展一起换才出流。 */
+function genLiveHlsTwin(u) {
+  var s = String(u || "");
+  if (!/\.flv([?#]|$)/i.test(s)) return "";
+  var hls = s.replace(/\.flv\./i, ".hls.").replace(/\.flv([?#]|$)/i, ".m3u8$1");
+  return hls === s ? "" : hls;
+}
+/* v47：播一条直播（单集详情，不进详情页，直接进播放器）。 */
+function genPlayLive(src, st, card, live) {
+  var raw = live.urls[0];
+  var play = genLiveHlsTwin(raw) || raw;
+  var title = live.name || (card && card.title) || "直播";
+  currentDetail = { title: title, cover: live.pic || (card && card.cover) || "", intro: "", episodes: [{ num: 1, url: play, seconds: 0 }], generic: true, genSrc: src.id, genRef: (card && card.ref) || "", live: true };
+  playEpisode(0);
+}
 function genExtractMediaUrl(s) {
   var m = String(s || "").match(/https?:\/\/[^\s"'<>\r\n]*?\.(mp4|m3u8|mov|mkv|webm)(\?[^\s"'<>\r\n]*)?/i);
   return m ? m[0] : "";
@@ -17495,7 +17566,7 @@ function genRunLazy(st, cap, baseUrl) {
   var rc = genRuleCtx(st);
   if (!baseUrl) { /* v36 P3：基地址为空（如首页/分类切换钮的 [LAZY:n]）——不预取，直接跑。 */
     return HikerSandbox.run(genInvokeCapSrc(cap), st.vars, 30000, {
-      MY_URL: "", MY_PAGE: 1, KEY: "", input: "", resCode: "", syncFetch: {},
+      MY_URL: "", MY_PAGE: 1, KEY: "", input: (cap && cap.sel) || "", resCode: "", syncFetch: {}, /* v47：$(x).lazyRule 的 input 就是 x（Hiker 语义），裸 [LAZY:n] 卡靠它取房间号；有基地址的集数路不受影响（另分支）。 */
       MY_RULE: rc.MY_RULE, MY_KEY: "", pages: rc.pages,
       items: st.items || {}, params: {}
     }).then(function (value) {
@@ -17977,6 +18048,267 @@ function bindHubStatic() {
 // synchronously inside the sandbox where WebCrypto (async) is unusable.
 // Ground truth: Node crypto AES-256-GCM on the real 新云帧享 video ciphertext.
 // Verified: real ciphertext decrypts identically to Node crypto; wrong key throws.
+/* v47：直播支持——Hiker md5（string/Uint8Array 入、hex 串出；主线程的 md5 是 bytes→bytes，
+   规则要 string→hex，另写自包含实现；向量已对 Node crypto 校验）与轻量 HTML 解析
+   （parseDomForArray/parseDomForHtml，&& 链式选择，Worker 里无 DOMParser；
+   解析真实 huya.com/g/ 得 378 分类、首项 英雄联盟/gid 1）。定义在主线程、拼进 Worker。 */
+function __v47md5hex(input) {
+  var bytes;
+  if (typeof input === "string") {
+    var s = String(input), n = s.length, out = [], i, c;
+    for (i = 0; i < n; i++) {
+      c = s.charCodeAt(i);
+      if (c < 0x80) { out.push(c); }
+      else if (c < 0x800) { out.push(0xc0 | (c >> 6)); out.push(0x80 | (c & 0x3f)); }
+      else if (c >= 0xd800 && c < 0xdc00 && i + 1 < n) {
+        var c2 = s.charCodeAt(i + 1);
+        if (c2 >= 0xdc00 && c2 < 0xe000) {
+          var cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+          out.push(0xf0 | (cp >> 18)); out.push(0x80 | ((cp >> 12) & 0x3f));
+          out.push(0x80 | ((cp >> 6) & 0x3f)); out.push(0x80 | (cp & 0x3f)); i++;
+        } else { out.push(0xe0 | (c >> 12)); out.push(0x80 | ((c >> 6) & 0x3f)); out.push(0x80 | (c & 0x3f)); }
+      }
+      else { out.push(0xe0 | (c >> 12)); out.push(0x80 | ((c >> 6) & 0x3f)); out.push(0x80 | (c & 0x3f)); }
+    }
+    bytes = out;
+  } else if (input && typeof input.length === "number") { bytes = input; }
+  else { bytes = []; }
+  function rol(x, k) { return ((x << k) | (x >>> (32 - k))) >>> 0; }
+  var K = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391];
+  var S = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
+  var len = bytes.length;
+  var bitLen = len * 8;
+  var padded = [];
+  var j;
+  for (j = 0; j < len; j++) padded.push(bytes[j] & 0xff);
+  padded.push(0x80);
+  while ((padded.length % 64) !== 56) padded.push(0);
+  for (j = 0; j < 8; j++) padded.push((bitLen / Math.pow(2, j * 8)) & 0xff);
+  var a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+  var HEX = "0123456789abcdef";
+  function le32(arr, off) { return (arr[off] | (arr[off + 1] << 8) | (arr[off + 2] << 16) | (arr[off + 3] << 24)) >>> 0; }
+  for (var off = 0; off < padded.length; off += 64) {
+    var M = [];
+    for (j = 0; j < 16; j++) M.push(le32(padded, off + j * 4));
+    var A = a0, B = b0, C = c0, D = d0, F, g, tmp;
+    for (var i2 = 0; i2 < 64; i2++) {
+      if (i2 < 16) { F = (B & C) | (~B & D); g = i2; }
+      else if (i2 < 32) { F = (D & B) | (~D & C); g = (5 * i2 + 1) % 16; }
+      else if (i2 < 48) { F = B ^ C ^ D; g = (3 * i2 + 5) % 16; }
+      else { F = C ^ (B | ~D); g = (7 * i2) % 16; }
+      F = (F + A + K[i2] + M[g]) | 0;
+      tmp = D; D = C; C = B;
+      B = (B + rol(F, S[i2])) | 0;
+      A = tmp;
+    }
+    a0 = (a0 + A) | 0; b0 = (b0 + B) | 0; c0 = (c0 + C) | 0; d0 = (d0 + D) | 0;
+  }
+  var words = [a0, b0, c0, d0], hex = "";
+  for (var w = 0; w < 4; w++) {
+    var v = words[w] >>> 0;
+    for (var b = 0; b < 4; b++) { var byte = (v >>> (b * 8)) & 0xff; hex += HEX[(byte >> 4) & 0xf] + HEX[byte & 0xf]; }
+  }
+  return hex;
+}
+
+function __v47DomShim() {
+  var VOID = { area: 1, base: 1, br: 1, col: 1, embed: 1, hr: 1, img: 1, input: 1, link: 1, meta: 1, param: 1, source: 1, track: 1, wbr: 1 };
+  function parseHtml(html) {
+    var root = { tag: "#root", attrs: {}, children: [] };
+    var stack = [root];
+    var s = String(html == null ? "" : html);
+    var pos = 0, n = s.length;
+    function parseAttrs(inner, tag) {
+      var attrs = {};
+      var attrRe = /([^\s=\/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+      var am;
+      while ((am = attrRe.exec(inner)) !== null) {
+        var an = am[1].toLowerCase();
+        if (an === tag.toLowerCase()) continue;
+        attrs[an] = am[2] !== undefined ? am[2] : (am[3] !== undefined ? am[3] : (am[4] !== undefined ? am[4] : ""));
+      }
+      return attrs;
+    }
+    while (pos < n) {
+      var lt = s.indexOf("<", pos);
+      if (lt < 0) {
+        var tail = s.slice(pos);
+        if (tail) stack[stack.length - 1].children.push({ text: tail });
+        break;
+      }
+      if (lt > pos) {
+        var t = s.slice(pos, lt);
+        if (t) stack[stack.length - 1].children.push({ text: t });
+      }
+      // comment / doctype / cdata / pi: skip to '>'
+      if (s.slice(lt, lt + 4) === "<!--") {
+        var ce = s.indexOf("-->", lt + 4);
+        pos = ce < 0 ? n : ce + 3;
+        continue;
+      }
+      if (s.slice(lt, lt + 9).toLowerCase() === "<![cdata[") {
+        var de = s.indexOf("]]>", lt + 9);
+        pos = de < 0 ? n : de + 3;
+        continue;
+      }
+      if (s.charAt(lt + 1) === "!" || s.charAt(lt + 1) === "?") {
+        var ge = s.indexOf(">", lt + 2);
+        pos = ge < 0 ? n : ge + 1;
+        continue;
+      }
+      var gt = s.indexOf(">", lt + 1);
+      if (gt < 0) { pos = n; break; }
+      var raw = s.slice(lt + 1, gt);
+      var closing = raw.charAt(0) === "/";
+      var inner = closing ? raw.slice(1) : raw;
+      var selfClose = /\/\s*$/.test(inner);
+      inner = inner.replace(/\/\s*$/, "");
+      var sp = inner.search(/\s/);
+      var tag = (sp < 0 ? inner : inner.slice(0, sp)).toLowerCase();
+      if (!tag || !/^[a-zA-Z][\w-]*$/.test(tag)) { pos = gt + 1; continue; }
+      if (closing) {
+        for (var d = stack.length - 1; d > 0; d--) {
+          if (stack[d].tag === tag) { stack.length = d; break; }
+        }
+        pos = gt + 1;
+        continue;
+      }
+      var el = { tag: tag, attrs: parseAttrs(inner, tag), children: [] };
+      stack[stack.length - 1].children.push(el);
+      pos = gt + 1;
+      if (selfClose || VOID[tag]) continue;
+      if (tag === "script" || tag === "style") {
+        // raw text: do not tokenize inside (JS/CSS contains '<')
+        var closeRe = new RegExp("</" + tag + "\\s*>", "i");
+        var rest = s.slice(pos);
+        var cm = closeRe.exec(rest);
+        if (cm) {
+          if (cm.index > 0) el.children.push({ text: rest.slice(0, cm.index) });
+          pos = pos + cm.index + cm[0].length;
+        } else { pos = n; }
+        continue;
+      }
+      stack.push(el);
+    }
+    return root;
+  }
+  function textOf(node) {
+    if (node.text !== undefined) return node.text;
+    var out = "";
+    for (var i = 0; i < (node.children || []).length; i++) out += textOf(node.children[i]);
+    return out;
+  }
+  function outerOf(node) {
+    if (node.text !== undefined) return node.text;
+    var a = "";
+    for (var k in node.attrs) a += " " + k + "=\"" + String(node.attrs[k]).replace(/"/g, "&quot;") + "\"";
+    var inner = "";
+    for (var i = 0; i < (node.children || []).length; i++) inner += outerOf(node.children[i]);
+    if (VOID[node.tag]) return "<" + node.tag + a + ">";
+    return "<" + node.tag + a + ">" + inner + "</" + node.tag + ">";
+  }
+  function matchStep(node, step) {
+    if (!node.tag || node.tag === "#root") return false;
+    var s = step;
+    if (s === "*") return true;
+    var br = s.match(/^\[([^\]=]+)(?:=([^\]]+))?\]$/);
+    if (br) {
+      var av = node.attrs[br[1].toLowerCase()];
+      if (av === undefined) return false;
+      if (br[2] !== undefined) return av === br[2].replace(/^['"]|['"]$/g, "");
+      return true;
+    }
+    var hash = s.indexOf("#");
+    var dot = s.indexOf(".");
+    var cut = s.length;
+    if (hash >= 0) cut = Math.min(cut, hash);
+    if (dot >= 0) cut = Math.min(cut, dot);
+    var tag = s.slice(0, cut);
+    var id = null, cls = null;
+    if (hash >= 0) id = s.slice(hash + 1).split(".")[0].split("[")[0];
+    if (dot >= 0) cls = s.slice(dot + 1).split("#")[0].split("[")[0];
+    if (tag && tag !== "*" && node.tag !== tag.toLowerCase()) return false;
+    if (id !== null && node.attrs.id !== id) return false;
+    if (cls !== null) {
+      var cl = (node.attrs["class"] || "").split(/\s+/);
+      if (cl.indexOf(cls) < 0) return false;
+    }
+    return true;
+  }
+  function isTerminal(step) {
+    if (step === "Text") return "text";
+    if (step.charAt(0) === "." || step.charAt(0) === "#" || step.charAt(0) === "[" || step === "*") return null;
+    return "word"; /* bare word: tag or attribute — decided by descendants (see runChain) */
+  }
+  function descendants(node, out) {
+    for (var i = 0; i < (node.children || []).length; i++) {
+      var c = node.children[i];
+      if (c.tag) { out.push(c); descendants(c, out); }
+    }
+    return out;
+  }
+  function runChain(html, sel) {
+    var root = parseHtml(html);
+    var steps = String(sel || "").split("&&").map(function (x) { return x.trim(); }).filter(function (x) { return x !== ""; });
+    var cur = [root];
+    var term = null;
+    for (var si = 0; si < steps.length; si++) {
+      var step = steps[si];
+      if (step === "Text") { term = "text"; break; }
+      var kind = isTerminal(step);
+      if (kind === "word") {
+        // bare word: tag if any descendant matches as a tag, else attribute terminal
+        var pool = [];
+        for (var ci = 0; ci < cur.length; ci++) descendants(cur[ci], pool);
+        var anyTag = false;
+        for (var ti = 0; ti < pool.length; ti++) if (pool[ti].tag === step.toLowerCase()) { anyTag = true; break; }
+        if (!anyTag) { term = "attr:" + step.toLowerCase(); break; }
+        kind = null;
+      }
+      var next = [];
+      for (var ni = 0; ni < cur.length; ni++) {
+        var all = descendants(cur[ni], []);
+        for (var ai = 0; ai < all.length; ai++) if (matchStep(all[ai], step)) next.push(all[ai]);
+      }
+      cur = next;
+      if (cur.length === 0) break;
+    }
+    return { nodes: cur, term: term };
+  }
+  function parseDomForArray(html, sel) {
+    var r = runChain(html, sel);
+    if (r.term === "text") return r.nodes.map(function (n) { return textOf(n); });
+    if (r.term && r.term.indexOf("attr:") === 0) {
+      var an = r.term.slice(5);
+      return r.nodes.map(function (n) { return n.attrs[an] === undefined ? "" : n.attrs[an]; });
+    }
+    return r.nodes.map(function (n) { return outerOf(n); });
+  }
+  function parseDomForHtml(html, sel) {
+    var r = runChain(html, sel);
+    if (r.nodes.length === 0) return "";
+    var n0 = r.nodes[0];
+    if (r.term === "text") return textOf(n0);
+    if (r.term && r.term.indexOf("attr:") === 0) {
+      var an = r.term.slice(5);
+      return n0.attrs[an] === undefined ? "" : n0.attrs[an];
+    }
+    return outerOf(n0);
+  }
+  return { parseDomForArray: parseDomForArray, parseDomForHtml: parseDomForHtml };
+}
+
 function __v36PackagesShim() {
   // ---------- GF(2^8) ----------
   function gfMul(a, b) {
@@ -18263,8 +18595,17 @@ var HikerSandbox = (function () {
     "  var jsonPart = i2 >= 0 ? rest.slice(i2 + 1) : \"\";",
     "  var opts = { method: meth.toUpperCase() };",
     "  if (jsonPart) {",
-    "    var j;",
-    "    try { j = JSON.parse(jsonPart); } catch (e) { throw new Error(\"请求后缀 JSON 解析失败：\" + (e.message || String(e))); }",
+    "    var j = null, kvOk = false;",
+    "    try { j = JSON.parse(jsonPart); } catch (e) { /* v47：Hiker 的 {K@V;K2@V2} 头写法（不是 JSON，如 search_url 的 {User-Agent@...}）——按首个 @ 分键值、; 分隔回落解析。 */",
+    "      var jp = jsonPart.trim();",
+    "      if (jp.charAt(0) === \"{\" && jp.charAt(jp.length - 1) === \"}\") {",
+    "        var hdrs = {};",
+    "        var parts = jp.slice(1, -1).split(\";\");",
+    "        for (var hi = 0; hi < parts.length; hi++) { var at = parts[hi].indexOf(\"@\"); if (at > 0) hdrs[parts[hi].slice(0, at).trim()] = parts[hi].slice(at + 1); }",
+    "        if (Object.keys(hdrs).length > 0) { opts.headers = hdrs; kvOk = true; }",
+    "      }",
+    "      if (!kvOk) throw new Error(\"请求后缀 JSON 解析失败：\" + (e.message || String(e)));",
+    "    }",
     "    if (j && typeof j === \"object\") {",
     "      if (j.headers && typeof j.headers === \"object\") opts.headers = j.headers;",
     "      if (j.body !== undefined) opts.body = j.body;",
@@ -18273,7 +18614,7 @@ var HikerSandbox = (function () {
     "  }",
     "  return { url: s.slice(0, i1), opts: opts };",
     "}",
-    "function __syncXhr(method, url, headers, body) { /* v36 P3：Worker 里同步 XHR（主线程禁同步、Worker 允许）。 */",
+    "function __syncXhr(method, url, headers, body) { /* v36 P3：Worker 里同步 XHR（主线程禁同步、Worker 允许）。v47：返回 {text, url, headers}（url 是最终地址 responseURL，供 withHeaders 取 location）。 */",
     "  var xhr = new XMLHttpRequest();",
     "  xhr.open(method, url, false);",
     "  xhr.timeout = 25000;",
@@ -18282,7 +18623,9 @@ var HikerSandbox = (function () {
     "  try { xhr.send(body == null ? null : body); } catch (e) { throw new Error(\"取数失败：\" + (e.message || String(e))); }",
     "  if (xhr.status === 0) throw new Error(\"取数失败：网络错误或跨域被拦（\" + String(url).slice(0, 80) + \")\");",
     "  if (xhr.status < 200 || xhr.status >= 300) throw new Error(\"HTTP \" + xhr.status);",
-    "  return xhr.responseText;",
+    "  var hdrs = {}; /* v47：响应头收进 {小写名:[值]}（供 withHeaders 取 location）。 */",
+    "  try { var rawH = xhr.getAllResponseHeaders() || \"\"; var lines = rawH.split(/\\r?\\n/); for (var hi = 0; hi < lines.length; hi++) { var ci = lines[hi].indexOf(\":\"); if (ci > 0) { var hk = lines[hi].slice(0, ci).trim().toLowerCase(); var hv = lines[hi].slice(ci + 1).trim(); if (hk) hdrs[hk] = [hv]; } } } catch (e) {}",
+    "  return { text: xhr.responseText, url: xhr.responseURL || url, headers: hdrs };",
     "}",
     "function fetchText(url, opts) { /* v36 P3：同步取数（Hiker 的 request() 是同步的）。先查 __syncFetch 预取表，再同步 XHR；返回 thenable 字符串。 */",
     "  var u = String(url);",
@@ -18305,7 +18648,13 @@ var HikerSandbox = (function () {
     "    if (/application\\/json/i.test(ct)) body = JSON.stringify(body);",
     "    else { var parts = []; for (var bk in body) parts.push(encodeURIComponent(bk) + \"=\" + encodeURIComponent(body[bk] == null ? \"\" : String(body[bk]))); if (!ct) headers[\"Content-Type\"] = \"application/x-www-form-urlencoded\"; body = parts.join(\"&\"); }",
     "  }",
-    "  return __syncThenable(__syncXhr(method, p.url, headers, body));",
+    "  var xr = __syncXhr(method, p.url, headers, body);",
+    "  if (o.withHeaders) { /* v47：Hiker request({withHeaders:true})——返回 {headers, body} 的 JSON 串；同步 XHR 拦不住重定向，改用最终地址 responseURL 充 location（规则要的就是跳转后的真实地址）；redirect:false 同样无法由同步 XHR 兑现，见上。 */",
+    "    var hm = {}; for (var hk2 in xr.headers) hm[hk2] = xr.headers[hk2];",
+    "    if (xr.url && xr.url !== p.url) hm.location = [xr.url];",
+    "    return __syncThenable(JSON.stringify({ headers: hm, body: xr.text }));",
+    "  }",
+    "  return __syncThenable(xr.text);",
     "}",
     "function request(url, opts) { return fetchText(url, opts); }",
     "function post(url, opts) {",
@@ -18331,6 +18680,20 @@ var HikerSandbox = (function () {
     "  if (__done[__runId]) return;",
     "  __done[__runId] = true;",
     "  self.postMessage({ type: \"result\", id: __runId, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, refresh: __refresh });",
+    "}",
+    "var PC_UA = \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36\"; /* v47：Hiker 桌面 UA 常量。注：User-Agent 是浏览器禁设头，setRequestHeader 会被静默忽略，实际发出的是浏览器默认 UA；这里只保证名字存在、规则不报错。 */",
+    "var MOBILE_UA = \"Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36\"; /* v47：Hiker 移动 UA 常量（同 PC_UA 说明）。 */",
+    "function base64Decode(s) { /* v47：Hiker base64 解码（UTF-8 字符串）。 */",
+    "  var bin = atob(String(s == null ? \"\" : s).replace(/\\s/g, \"\"));",
+    "  var bytes = new Uint8Array(bin.length);",
+    "  for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);",
+    "  try { return decodeURIComponent(Array.prototype.map.call(bytes, function (b) { return \"%\" + (\"0\" + b.toString(16)).slice(-2); }).join(\"\")); } catch (e) { return bin; }",
+    "}",
+    "function setHomeResult(v) { /* v47：Hiker 首页结果——{data:[...]} 拆包成数组，与 setResult 同款处理。 */",
+    "  setResult(v && v.data !== undefined ? v.data : v);",
+    "}",
+    "function setSearchResult(v) { /* v47：Hiker 搜索结果（同 setHomeResult）。 */",
+    "  setResult(v && v.data !== undefined ? v.data : v);",
     "}",
     "function $(sel) {",
     "  function cap(kind, fn) {",
@@ -18402,7 +18765,7 @@ var HikerSandbox = (function () {
   var lastCaptured = {}, lastVars = null, lastItems = null, lastRefresh = false; /* v36 P3 */
   function ensure() {
     if (worker) return worker;
-    var blob = new Blob([WORKER_SRC + "\nvar Packages = (" + __v36PackagesShim.toString() + ")();"], { type: "text/javascript" }); /* v36 P3：Packages 垫片（同步 AES-GCM）拼进 Worker。 */
+    var blob = new Blob([WORKER_SRC + "\nvar Packages = (" + __v36PackagesShim.toString() + ")();\nvar md5 = (" + __v47md5hex.toString() + ");\nvar __dom47 = (" + __v47DomShim.toString() + ")();\nvar parseDomForArray = __dom47.parseDomForArray;\nvar parseDomForHtml = __dom47.parseDomForHtml;"], { type: "text/javascript" }); /* v36 P3：Packages 垫片（同步 AES-GCM）拼进 Worker。v47：md5 + parseDom 垫片同款拼入。 */
     worker = new Worker(URL.createObjectURL(blob));
     ready = false;
     worker.onmessage = function (e) {
