@@ -155,6 +155,7 @@ img{display:block}
 .ep-sheet-head{margin-bottom:8px;display:flex;align-items:center;justify-content:space-between}
 .ep-sheet-head span{font-size:14px;color:#fff}
 .ep-sheet-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}
+.ep-sheet-lines{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}
 .ep-sheet-btn{border-radius:8px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.05);padding:8px 4px;font-size:12px;color:#fff}
 .ep-sheet-btn.on{border-color:#fbbf24;background:rgba(251,191,36,.2);color:#fcd34d}
 .player-hint{margin-top:8px;text-align:center;font-size:12px;color:var(--faint)}
@@ -460,6 +461,7 @@ img{display:block}
       </div>
       <div class="ep-sheet hidden" id="epSheet">
         <div class="ep-sheet-head"><span id="epSheetTitle">选集</span><button type="button" class="pill-btn" id="btnEpSheetClose">关闭</button></div>
+        <div class="ep-sheet-lines hidden" id="epSheetLines" role="group" aria-label="线路"></div>
         <div class="ep-sheet-grid" id="epSheetGrid"></div>
       </div>
       </div>
@@ -473,7 +475,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 44;
+var PLUGIN_VERSION = 45;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -15431,7 +15433,10 @@ function renderBottom() {
   renderQualityBtn();
   E.volBtn.textContent = player.muted ? "静音" : "音量";
   E.volRange.value = String(player.muted ? 0 : player.volume);
-  E.topTitle.textContent = "第 " + player.detail.episodes[player.index].num + " 集";
+  /* v45：切线到更短的线路后 player.index 可能超出新列表长度（播 20 集切到
+     18 集线）——下标守卫住，不抛错；播的那集不在新列表里时按下标显示集号。 */
+  var curEp = player.detail.episodes[player.index];
+  E.topTitle.textContent = "第 " + (curEp ? curEp.num : player.index + 1) + " 集";
   E.closeBtn.textContent = isFs() ? "退出全屏" : "‹ 返回详情";
   var fsNow = isFs();
   if (player._fsIcon !== fsNow) {
@@ -15442,11 +15447,15 @@ function renderBottom() {
   $("playerCrumb").textContent = player.detail.title + " · 第 " + (player.index + 1) + " / " + player.detail.episodes.length + " 集";
 }
 
-function renderEpSheet() {
+function renderEpSheet(playingNum) {
   var E = playerEls();
   E.sheetGrid.innerHTML = "";
   player.detail.episodes.forEach(function (ep, i) {
-    var b = el("button", "ep-sheet-btn" + (i === player.index ? " on" : ""), String(ep.num));
+    /* v45：playingNum 有值时按集号高亮正在播的那集（切线后用——下标在新线路
+       里可能指到另一集或越界）；平时按下标。新线路没有该集号时不高亮任何
+       集，下标越界时也不高亮，不崩。 */
+    var on = (typeof playingNum === "number") ? (ep.num === playingNum) : (i === player.index);
+    var b = el("button", "ep-sheet-btn" + (on ? " on" : ""), String(ep.num));
     b.type = "button";
     b.addEventListener("click", function () {
       E.sheet.classList.add("hidden");
@@ -15455,6 +15464,7 @@ function renderEpSheet() {
     E.sheetGrid.appendChild(b);
   });
   $("epSheetTitle").textContent = "选集（" + player.detail.episodes.length + " 集）";
+  renderEpSheetLines(); /* v45：抽屉顶部线路行随网格一起刷新。 */
 }
 
 function maybeResumeFallbackAudio() {
@@ -15672,6 +15682,7 @@ function playEpisode(index, opts) {
   var o = initialOrientation(detail);
   player.detail = detail;
   player.index = index;
+  player.playingNum = detail.episodes[index].num; /* v45：正在播那集的集号——切线/切排序后按集号找高亮；下标在新列表里可能指到另一集或越界。 */
   player.h264Redirect = false;
   player.playing = false;
   player.time = 0;
@@ -17194,16 +17205,18 @@ function genExtractGenLines(value) {
   }
   return { lines: lines, sort: sort };
 }
-function renderGenLines() {
-  var d = currentDetail;
-  var tabs = $("lineTabs");
+/* v45：线路/排序按钮渲染（详情页 #lineTabs 与播放器抽屉 #epSheetLines 共用同一
+   份 currentDetail.genLines/genSort 状态，所以两边永远一致）。onLine(i)/onSort()
+   由调用方给——两处都走同一个 genSetGenLine/genSetGenSort，重跑详情后抽屉随之
+   刷新（见 genReloadDetail）。 */
+function renderLineButtons(tabs, d, onLine, onSort) {
   tabs.innerHTML = "";
   var lines = (d && d.genLines) || [];
   lines.forEach(function (ln, i) {
     var b = el("button", "line-tab" + (ln.cur ? " on" : ""), ln.name);
     b.type = "button";
     if (!ln.cur && ln.lazyId) {
-      b.addEventListener("click", function () { genSetGenLine(i); });
+      b.addEventListener("click", function () { onLine(i); });
     } else {
       b.disabled = true; /* 当前线不可点（规则给它 hiker://empty）。 */
     }
@@ -17212,10 +17225,28 @@ function renderGenLines() {
   if (d && d.genSort && d.genSort.lazyId) {
     var s = el("button", "line-tab", d.genSort.name);
     s.type = "button";
-    s.addEventListener("click", function () { genSetGenSort(); });
+    s.addEventListener("click", function () { onSort(); });
     tabs.appendChild(s);
   }
+}
+function renderGenLines() {
+  var d = currentDetail;
+  var tabs = $("lineTabs");
+  renderLineButtons(tabs, d, genSetGenLine, genSetGenSort);
   tabs.classList.remove("hidden");
+}
+/* v45：抽屉顶部的线路行（集数网格正上方）。只有多线路的通用详情才显示——
+   单线无可切的线（不占地方），CMS/红果/无线路的通用详情也不显示，行为不变。 */
+function renderEpSheetLines() {
+  var row = $("epSheetLines");
+  var d = player.detail;
+  row.innerHTML = "";
+  if (!d || !d.generic || !(d.genLines && d.genLines.length >= 2)) {
+    row.classList.add("hidden");
+    return;
+  }
+  renderLineButtons(row, d, genSetGenLine, genSetGenSort);
+  row.classList.remove("hidden");
 }
 /* v44：跑一条线路/排序 lazy（只为副作用：putMyVar 写线/序 + refreshPage）。
    lazy 返回 'hiker://empty' 之类非播址字符串是正常的；返回空也不拦——
@@ -17275,6 +17306,13 @@ function genReloadDetail() {
   if (!src || src.kind !== "generic") return Promise.reject(new Error("源找不到了"));
   var st = genStateFor(src);
   var raw = (src.def && src.def.raw) || {};
+  /* v45：正在播那集的集号取 playEpisode 时记下的 player.playingNum——不能在
+     这里现取 d.episodes[player.index].num：切排序后列表顺序已变，下标指到的
+     不再是正在播的那集（倒序表里 index 4 是 18 号，不是 5 号）；新线路比
+     下标短时下标还会越界。sheetWasOpen 只在播的正是这个详情时才取
+     （player.detail === d），否则抽屉与这次切换无关。 */
+  var playingNum = (player.detail === d && typeof player.playingNum === "number") ? player.playingNum : null;
+  var sheetWasOpen = (player.detail === d) && !$("epSheet").classList.contains("hidden");
   var p;
   if (d.genReload.kind === "page") {
     var pg = genPageOf(raw, d.genReload.pageName);
@@ -17297,6 +17335,13 @@ function genReloadDetail() {
     d.genSort = lx.sort;
     d.episodes = eps;
     renderDetail();
+    /* v45：抽屉开着时就地刷新——线路行与网格都按新状态重渲染，抽屉不关、
+       正在播的视频不重起（不调 playEpisode、不动 loadToken/index）。
+       详情页的 #lineTabs 由上面 renderDetail() 刷新，两边共用同一份状态。 */
+    if (sheetWasOpen && player.detail === d) {
+      renderEpSheetLines();
+      renderEpSheet(playingNum);
+    }
   });
 }
 function genOpenPage(src, st, card, pageName) {
