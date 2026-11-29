@@ -473,7 +473,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 42;
+var PLUGIN_VERSION = 43;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -16834,7 +16834,9 @@ function genNormEp(o, i) {
   var url = typeof o.url === "string" ? o.url : "";
   if (!url) return null;
   var title = (typeof o.title === "string" && o.title) ? o.title : ("第" + (i + 1) + "集");
-  var m = title.match(/(\d+)/);
+  /* v43：集号从去标签后的标题里取——规则常在标题里包 <font size="1"> 这类带数字的
+     属性，直接对原串取首个数字会全取成 1（如影视工厂 22 集全是 1）。 */
+  var m = genStripHtml(title).match(/(\d+)/);
   var num = m ? parseInt(m[1], 10) : (i + 1);
   var tip = title;
   if (typeof o.desc === "string" && o.desc) tip += "\n" + o.desc;
@@ -17039,6 +17041,9 @@ function genLoadCategory(srcId, classKey, page, append) {
   if (!url) { st.loading = false; st.error = "该规则没有列表地址（url / class_url），取不到列表"; renderGenBrowse(src); return; }
   st.nav = cat ? cat.k : "";
   st.page = page; st.loading = true; st.error = ""; st.isSearch = false; st.searchNote = "";
+  /* v43：替换加载先清空 st.cards 再异步取数；上一页的 chips 须在清空前快照，
+     否则 .then 里 st.cards 已是空数组、没东西可留。 */
+  var prevCardsV43 = st.cards.slice();
   if (!append) st.cards = [];
   renderGenBrowse(src);
   genEnsurePreRule(src).then(function () { /* v36 P3：带 preRule 的规则先跑 preRule（置 hosturl/cookie），再跑 find_rule。 */
@@ -17046,14 +17051,38 @@ function genLoadCategory(srcId, classKey, page, append) {
   }).then(function (value) {
     var cards = [];
     for (var j = 0; j < value.length; j++) { var c = genNormCard(value[j]); if (c) cards.push(c); }
+    /* v43：规则只在第 1 页发筛选 chips，第 2 页起只回列表；重取替换
+       （append=false，如规则自带“下一页”/refreshPage）时，新响应里没有筛选
+       chips 就把上一次的 chips 留在列表顶部，类别不消失。追加时旧 chips 本来
+       就在 st.cards 里，不用补；新响应自带筛选 chips 时（第 1 页/切分类）
+       直接用新的。 */
+    if (!append) {
+      var newHasFilters = false;
+      for (var j = 0; j < value.length; j++) {
+        var vo = value[j];
+        if (vo && typeof vo === "object" && vo.col_type === "scroll_button") { newHasFilters = true; break; }
+      }
+      if (!newHasFilters) {
+        var newTitles = {};
+        for (var m = 0; m < cards.length; m++) newTitles[genStripHtml(cards[m].title).replace(/^[✓✔]\s*/, "").trim()] = true;
+        var prevChips = prevCardsV43.filter(function (c) {
+          if (c.cover || c.desc) return false;
+          return !newTitles[genStripHtml(c.title).replace(/^[✓✔]\s*/, "").trim()];
+        });
+        if (prevChips.length > 0) cards = prevChips.concat(cards);
+      }
+    }
     st.cards = append ? st.cards.concat(cards) : cards;
     st.hasMore = cards.length > 0;
     st.loading = false; st.error = "";
-    renderGenBrowse(src);
+    /* v43：过期加载回调不抢渲染——切走/删源后慢加载才回来时，只更新 state，
+       不把旧状态渲染进共用列表、不把 genCur 指回已删的源。 */
+    if (genCur === srcId && findSource(srcId)) renderGenBrowse(src);
   }).catch(function (e) {
     st.loading = false;
     st.error = e instanceof Error ? e.message : String(e);
-    renderGenBrowse(src);
+    /* v43：过期加载回调不抢渲染（同 .then）。 */
+    if (genCur === srcId && findSource(srcId)) renderGenBrowse(src);
   });
 }
 function genLoadSearch(srcId, query) {
@@ -17081,11 +17110,13 @@ function genLoadSearch(srcId, query) {
     for (var j = 0; j < value.length; j++) { var c = genNormCard(value[j]); if (c) cards.push(c); }
     st.cards = cards; st.hasMore = false; st.loading = false; st.error = "";
     st.searchNote = cards.length === 0 ? ("搜「" + q + "」没有结果（站方就是这么匹配的，换个剧名试试）") : "";
-    renderGenBrowse(src);
+    /* v43：过期加载回调不抢渲染（同 genLoadCategory）。 */
+    if (genCur === srcId && findSource(srcId)) renderGenBrowse(src);
   }).catch(function (e) {
     st.loading = false;
     st.error = e instanceof Error ? e.message : String(e);
-    renderGenBrowse(src);
+    /* v43：过期加载回调不抢渲染（同 .then）。 */
+    if (genCur === srcId && findSource(srcId)) renderGenBrowse(src);
   });
 }
 /* v20 P2：执行卡上 [RULE:n] 的 rule() 子页（取集数列表），复用详情视图。
@@ -17135,6 +17166,8 @@ function genOpenPage(src, st, card, pageName) {
     var eps = [];
     for (var j = 0; j < value.length; j++) { if (!genIsEpisodeItem(value[j])) continue; var ep = genNormEp(value[j], eps.length); if (ep) eps.push(ep); }
     if (eps.length === 0) {
+      /* v43：过期详情回调不踢人——已不在这个详情页时不回列表。 */
+      if (!currentDetail || !currentDetail.generic || currentDetail.genRef !== card.ref) return;
       showToast("详情没有取到集数（" + pageName + " 页返回空）");
       showView("browse");
       return;
@@ -17143,6 +17176,8 @@ function genOpenPage(src, st, card, pageName) {
     currentDetail.episodes = eps;
     renderDetail();
   }).catch(function (e) {
+    /* v43：过期详情回调不踢人（同空结果分支）。 */
+    if (!currentDetail || !currentDetail.generic || currentDetail.genRef !== card.ref) return;
     showToast("打开失败（" + src.title + "）：" + (e instanceof Error ? e.message : String(e)));
     showView("browse");
   });
