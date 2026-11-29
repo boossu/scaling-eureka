@@ -467,7 +467,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 30;
+var PLUGIN_VERSION = 31;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14064,9 +14064,16 @@ HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
   this.mediaSource = ms;
   var audio = new Audio();
   audio.preload = "auto";
-  /* v23：回落音频默认静音起播——静音 play 不受手势策略拦截，WASM 可零点自动播；
-     用户第一次点按播放器（任意处）即恢复声音，此后各集都有声起播。 */
-  audio.muted = !player._fbAudioUnmuted;
+  /* v31：一律静音起播——v23 的 _fbAudioUnmuted 粘性旗（点按后各集以未静音
+     起播）是错的：自动续播到下一集时没有新手势，未静音 play() 被手机手
+     势策略拦（NotAllowedError），音频恒 paused、currentTime 恒 0，画面照
+     播、只丢声音（用户真机：自动播到第 2 集没声；手动选集有新手势所以
+     有声；浏览器复现：blockCount=2）。静音 play 不受手势策略拦截，
+     kickAudio 同步以属性解音（v25，0ms，不调 play()），有声起播与旧行为
+     一致；用户显式静音（_fbUserMuted）时 kickAudio 不解音。
+     _fbAudioUnmuted 旗本身保留（点按恢复/音量键等处仍用），只不再决定
+     新集音频的初始 muted。 */
+  audio.muted = true;
   this.audio = audio;
   player.muted = audio.muted;
   audio.src = URL.createObjectURL(ms);
@@ -14137,7 +14144,8 @@ HevcFallbackPlayer.prototype.appendNextAudioSegment = function () {
 HevcFallbackPlayer.prototype.kickAudio = function () {
   if (!this.audio || this.audioFailed) return;
   var self = this;
-  var p = this.audio.play();
+  var a = this.audio; /* v31：catch 里用它，防拒到时已切集、误动新集元素 */
+  var p = a.play();
   /* v25：play() 一发起就自动取消静音，不等 "playing" 事件——
      手机 WebView 上 "playing" 要等首段音频数据到了才触发，数据慢时
      自动解音跟着晚 ~15s（用户原话“自动解音太慢”）。play() 是静音
@@ -14154,7 +14162,20 @@ HevcFallbackPlayer.prototype.kickAudio = function () {
     p.catch(function (e) {
       var name = e instanceof Error ? e.name : "";
       if (name === "NotAllowedError") {
-        if (self.events.onNeedGesture) self.events.onNeedGesture();
+        /* v31 兜底：未静音 play() 被手势策略拦（如 fb.play() 在音频已解音
+           又暂停时重调 play()）——静音重播一次再以属性解音（v25 路，
+           不调 play()，不受手势策略拦），不静默丢声；用户显式静音
+           （_fbUserMuted）时不重播不解音；重播再失败才走 onNeedGesture。 */
+        if (a === self.audio && !a.muted && !player._fbUserMuted) {
+          a.muted = true;
+          var p2 = a.play();
+          self._autoUnmuted = true;
+          a.muted = false;
+          player.muted = false;
+          if (p2) p2.catch(function () { if (self.events.onNeedGesture) self.events.onNeedGesture(); });
+        } else {
+          if (self.events.onNeedGesture) self.events.onNeedGesture();
+        }
       } else {
         self.audioFailed = true;
         if (self.events.onAudio) self.events.onAudio("failed", "音频起播失败：" + (name || "未知"));
