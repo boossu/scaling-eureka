@@ -498,7 +498,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 48;
+var PLUGIN_VERSION = 49;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -17189,7 +17189,11 @@ function genLoadSearch(srcId, query) {
   }
   var js = genJsOf(raw, "searchFind", "该规则没有 searchFind，搜不了");
   if (js.err) { st.loading = false; st.error = js.err; renderGenBrowse(src); return; }
-  var url = genSubUrl(raw.search_url, { k1: "", k2: encodeURIComponent(q), page: 1 });
+  /* v49：搜索关键词进 MY_URL 时不预编码——海阔的 ** 替换传原词，规则拿原词
+     签名/拼地址（如七猫 search 签名覆盖原词；预编码会让服务端验签失败、搜出
+     0 条）。发包时 fetch/XHR 自会按 URL 编码；规则自己要编码的（如新云帧享
+     searchFind 里 encodeURIComponent(key)）也不再双重编码。通用。 */
+  var url = genSubUrl(raw.search_url, { k1: "", k2: q, page: 1 });
   st.page = 1; st.loading = true; st.error = ""; st.isSearch = true; st.query = q; st.searchNote = "";
   st.cards = [];
   renderGenBrowse(src);
@@ -18626,6 +18630,34 @@ var HikerSandbox = (function () {
     "  }",
     "  throw new Error(\"规则里没有名为 \" + name + \" 的页面\");",
     "}",
+    "var __required = {}; /* v49：$.require(name) 的模块缓存（每 run 重置，见 onmessage 的 __captured 重置处）。 */",
+    "function __requirePage(name) { /* v49：Hiker $.require(name)——按 name/path 找规则自有 pages 里那页，执行其 rule JS，返回 $.exports；同 run 内只执行一次。 */",
+    "  if (__required[name]) return __required[name];",
+    "  var src = __pageOf(name);",
+    "  var prev = $.exports;",
+    "  try {",
+    "    eval(src); /* 直接 eval：页里的函数声明落在本次 eval 的词法环境，相互引用与闭包正常；$.exports = {...} 写到 $ 函数对象上；顶层不污染 Worker 全局。 */",
+    "  } catch (e) { $.exports = prev; throw new Error(\"加载子页 \" + name + \" 失败：\" + (e.message || String(e))); }",
+    "  var ex = $.exports;",
+    "  $.exports = prev;",
+    "  if (!ex || typeof ex !== \"object\") throw new Error(\"子页 \" + name + \" 没有 $.exports\");",
+    "  __required[name] = ex;",
+    "  return ex;",
+    "}",
+    "var __required = {}; /* v49：$.require(name) 的模块缓存（每 run 重置，见 onmessage 的 __captured 重置处）。 */",
+    "function __requirePage(name) { /* v49：Hiker $.require(name)——按 name/path 找规则自有 pages 里那页，执行其 rule JS，返回 $.exports；同 run 内只执行一次。 */",
+    "  if (__required[name]) return __required[name];",
+    "  var src = __pageOf(name);",
+    "  var prev = $.exports;",
+    "  try {",
+    "    eval(src); /* 直接 eval：页里的函数声明落在本次 eval 的词法环境，相互引用与闭包正常；$.exports = {...} 写到 $ 函数对象上；顶层不污染 Worker 全局。 */",
+    "  } catch (e) { $.exports = prev; throw new Error(\"加载子页 \" + name + \" 失败：\" + (e.message || String(e))); }",
+    "  var ex = $.exports;",
+    "  $.exports = prev;",
+    "  if (!ex || typeof ex !== \"object\") throw new Error(\"子页 \" + name + \" 没有 $.exports\");",
+    "  __required[name] = ex;",
+    "  return ex;",
+    "}",
     "var __items = {}; /* v36 P3：getItem/setItem 的持久存储（按源隔离，主线程经 ctx.items 传入、经 result.items 收回、存 localStorage）。 */",
     "var __params = {}; /* v36 P3：getParam/MY_PARAMS 的页参数（如 ?vid=，主线程经 ctx.params 传入）。 */",
     "var __refresh = false; /* v36 P3：refreshPage() 置位，主线程读回后重载列表。 */",
@@ -18763,6 +18795,32 @@ var HikerSandbox = (function () {
     "  for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);",
     "  try { return decodeURIComponent(Array.prototype.map.call(bytes, function (b) { return \"%\" + (\"0\" + b.toString(16)).slice(-2); }).join(\"\")); } catch (e) { return bin; }",
     "}",
+    "function base64Encode(s) { /* v49：Hiker base64 编码（UTF-8 字符串，与 base64Decode 对称）。 */",
+    "  var t = String(s == null ? \"\" : s);",
+    "  var bytes = new TextEncoder().encode(t);",
+    "  var bin = \"\";",
+    "  for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);",
+    "  return btoa(bin);",
+    "}",
+    "function toast(msg) { /* v49：Hiker toast——Worker 里无界面，只记控制台；规则不依赖返回值（如函数页里 toast(\"qm_params\") 只是打点）。 */",
+    "  try { console.log(\"[rule toast]\", String(msg == null ? \"\" : msg)); } catch (e) {}",
+    "}",
+    "function log(msg) { /* v49：Hiker log——Worker 控制台输出；规则只在 catch 里记错，不依赖返回值。 */",
+    "  try { console.log(\"[rule]\", String(msg == null ? \"\" : msg)); } catch (e) {}",
+    "}",
+    "function base64Encode(s) { /* v49：Hiker base64 编码（UTF-8 字符串，与 base64Decode 对称）。 */",
+    "  var t = String(s == null ? \"\" : s);",
+    "  var bytes = new TextEncoder().encode(t);",
+    "  var bin = \"\";",
+    "  for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);",
+    "  return btoa(bin);",
+    "}",
+    "function toast(msg) { /* v49：Hiker toast——Worker 里无界面，只记控制台；规则不依赖返回值（如函数页里 toast(\"qm_params\") 只是打点）。 */",
+    "  try { console.log(\"[rule toast]\", String(msg == null ? \"\" : msg)); } catch (e) {}",
+    "}",
+    "function log(msg) { /* v49：Hiker log——Worker 控制台输出；规则只在 catch 里记错，不依赖返回值。 */",
+    "  try { console.log(\"[rule]\", String(msg == null ? \"\" : msg)); } catch (e) {}",
+    "}",
     "function setHomeResult(v) { /* v47：Hiker 首页结果——{data:[...]} 拆包成数组，与 setResult 同款处理。 */",
     "  setResult(v && v.data !== undefined ? v.data : v);",
     "}",
@@ -18790,6 +18848,8 @@ var HikerSandbox = (function () {
     "    throw new Error(\"引擎未实现 $ 选择器（P5），只支持 .rule()/.lazyRule() 捕获\");",
     "  } });",
     "}",
+    "$.require = function (name) { return __requirePage(name); }; /* v49：Hiker $.require(name)——加载规则自有 pages 里的子页当模块（不走 $() 选择器）。 */",
+    "$.require = function (name) { return __requirePage(name); }; /* v49：Hiker $.require(name)——加载规则自有 pages 里的子页当模块（不走 $() 选择器）。 */",
     "self.onmessage = function (e) {",
     "  var m = e.data || {};",
     "  if (m.type === \"__fetchResult\") {",
@@ -18809,6 +18869,8 @@ var HikerSandbox = (function () {
     "  __syncFetch = (m.ctx && m.ctx.syncFetch) || {};",
     "  __pages = (m.ctx && m.ctx.pages) || null; /* v42 */",
     "  __captured = {};",
+    "  __required = {}; /* v49：$.require 模块缓存随 run 重置（跨规则不串页）。 */",
+    "  __required = {}; /* v49：$.require 模块缓存随 run 重置（跨规则不串页）。 */",
     "  var __ctx = m.ctx || {};",
     "  try {",
     "    var fn = new Function(\"fetchText\", \"request\", \"post\", \"fetch\", \"getVar\", \"putVar\", \"setVar\", \"setResult\", \"getResCode\", \"MY_URL\", \"MY_PAGE\", \"KEY\", \"$\", \"input\", \"getItem\", \"setItem\", \"getMyVar\", \"putMyVar\", \"getParam\", \"MY_PARAMS\", \"storage0\", \"refreshPage\", \"MY_RULE\", \"MY_KEY\", m.code);",
