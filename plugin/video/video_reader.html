@@ -469,7 +469,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 35;
+var PLUGIN_VERSION = 36;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -16534,16 +16534,18 @@ function renderSrcTabs() {
      按 kind:id 存，[RULE:n]/[LAZY:n] 标记附在 setResult 值里）。P2 起执行：
      点卡跑 rule() 子页（genOpenRuleCard），点集跑 lazyRule() 取址（genRunLazy）。
      其他 $ 调用直接抛清晰错，不静默空。
-   - preRule：本期不跑（P3）。规则带 preRule 时列表/搜索/详情一律明报“需 preRule”，
-     不进沙箱、不返回空列表。
+   - preRule（v36 P3）：带 preRule 的规则先跑 preRule（同步取数，见下），副作用
+     （hosturl/imgUrl/version 进 vars；deviceCode/cookie/b/uid 进 items、存
+     localStorage）留给后续取数；preRule 失败如实报错，不进空列表。
    - 播放：集 URL 是直链才播（mp4 走原生、原生失败由 onVideoError 回落 WASM；
      m3u8 走现有 HLS 路）。lazyRule() 算出的地址先过直链校验，不干净时从中
      提取第一个 http(s) 媒体直链再播（通用提取，见 genExtractMediaUrl），
      提不到明报失败，不静默。
    - 翻页：MY_PAGE 递增，下一页追加（append），上一页重取替换。
-   已知局限（P3 再处理）：Hiker 的 request() 是同步的，浏览器里是 Promise——
-   规则里写 `let html = request(MY_URL)` 这种同步写法，本期拿到的会是 Promise
-   而不是文本；本期靠 getResCode() 覆盖（酷短剧与合成规则都走它）。
+   同步取数（v36 P3）：Hiker 的 request() 是同步的——Worker 里用同步 XHR 实现，
+   返回 thenable 字符串（同步写法与 P1 的 request().then() 都通）；getItem/
+   setItem/getMyVar/putMyVar/getParam/MY_PARAMS/storage0/refreshPage 已接；
+   decryptText 的 Packages 桥用纯 JS 同步 AES-256-GCM 垫片实现。
    例外（v20 P2）：lazyRule() 执行时引擎预取 MY_URL，fetch/request/post 对
    该地址同步返回文本（__syncFetch），支持规则里 `String(fetch(input))` 这种同步写法。 */
 var genStates = {};
@@ -16555,7 +16557,8 @@ function genStateFor(src) {
     genStates[src.id] = {
       src: src, cats: genCats(raw0), nav: "", page: 1, cards: [], hasMore: false,
       loading: false, error: "", isSearch: false, query: "", searchNote: "",
-      vars: {}, captured: {}, entered: false
+      vars: {}, captured: {}, entered: false,
+      items: genLoadItems(src.id), preRuleDone: false, preRulePromise: null /* v36 P3 */
     };
   }
   return genStates[src.id];
@@ -16590,8 +16593,15 @@ function genListUrlFor(raw, cat, page) {
 function genJsOf(raw, field, missingMsg) {
   var s = raw[field];
   if (typeof s !== "string" || s.trim() === "") return { err: missingMsg };
-  if (s.slice(0, 3) !== "js:") return { err: "规则用了 $ 选择器，引擎未实现（P5）" };
-  return { code: s.slice(3) };
+  var t = s.trim();
+  if (t.slice(0, 3) === "js:") return { code: t.slice(3) };
+  /* v36 P3：js: 前缀可省——海阔规则的 searchFind 就是不带前缀的纯 JS
+     （var d = [];...），旧版把它当成 $ 选择器拒了、搜索恒报 P5。以 $
+     开头的才是 $ 选择器；以 JS 语句起头的按纯 JS 跑；其余（裸 CSS
+     选择器等）仍报 P5，不静默。 */
+  if (t.charAt(0) === "$") return { err: "规则用了 $ 选择器，引擎未实现（P5）" };
+  if (/^(var|let|const|function|if|for|while|do|switch|try|return|throw|new)\b|^\/\/|\/\*|^[{(;]/.test(t)) return { code: t };
+  return { err: "规则用了 $ 选择器，引擎未实现（P5）" };
 }
 function genNormCard(o) {
   if (!o || typeof o !== "object") return null;
@@ -16640,6 +16650,122 @@ function genMergeCaptured(st, lc) {
     st.captured[(cap.kind === "rule" ? "RULE" : "LAZY") + ":" + id] = cap;
   }
 }
+/* v36 P3：通用源的持久存储（getItem/setItem）。按源隔离，存 localStorage，
+   键 genItems:<srcId>。preRule 写的 deviceCode/cookie/b/uid 靠它跨页存活；
+   存储不可用时只存内存，不致命。 */
+function genItemsKey(srcId) { return "genItems:" + srcId; }
+function genLoadItems(srcId) {
+  try {
+    if (typeof window.localStorage === "undefined") return {};
+    var s = window.localStorage.getItem(genItemsKey(srcId));
+    if (!s) return {};
+    var o = JSON.parse(s);
+    return (o && typeof o === "object") ? o : {};
+  } catch (e) { return {}; }
+}
+function genSaveItems(srcId, items) {
+  try {
+    if (typeof window.localStorage === "undefined") return;
+    window.localStorage.setItem(genItemsKey(srcId), JSON.stringify(items || {}));
+  } catch (e) {}
+}
+/* v36 P3：从 hiker://empty?vid=123#... 这类地址里取查询参数（供 pages 用）。 */
+function genParamsOf(url) {
+  var out = {};
+  try {
+    var s = String(url || "");
+    var qi = s.indexOf("?");
+    if (qi < 0) return out;
+    var q = s.slice(qi + 1);
+    var hi = q.indexOf("#");
+    if (hi >= 0) q = q.slice(0, hi);
+    q.split("&").forEach(function (pair) {
+      if (!pair) return;
+      var eq = pair.indexOf("=");
+      var k = eq >= 0 ? pair.slice(0, eq) : pair;
+      var v = eq >= 0 ? pair.slice(eq + 1) : "";
+      try { out[decodeURIComponent(k)] = decodeURIComponent(v); } catch (e) { out[k] = v; }
+    });
+  } catch (e) {}
+  return out;
+}
+/* v36 P3：pages 是 JSON 串（或数组），按 name/path 找一页，返回 js 代码（去 js: 前缀）。 */
+function genPageOf(raw, name) {
+  var pages = raw.pages;
+  if (typeof pages === "string") {
+    try { pages = JSON.parse(pages); } catch (e) { return { err: "规则的 pages 解析失败" }; }
+  }
+  if (!Array.isArray(pages)) return { err: "规则没有 pages" };
+  for (var i = 0; i < pages.length; i++) {
+    var p = pages[i];
+    if (p && (p.name === name || p.path === name)) {
+      var s = p.rule;
+      if (typeof s !== "string" || !s.trim()) return { err: "页面 " + name + " 没有 rule" };
+      if (s.slice(0, 3) !== "js:") return { err: "页面 " + name + " 不是 js: 规则" };
+      return { code: s.slice(3) };
+    }
+  }
+  return { err: "规则里没有名为 " + name + " 的页面" };
+}
+/* v36 P3：卡地址里的 $.require("NAME")（Hiker 子页，如 @rule=js:$.require("erji")）。 */
+function genRequireOf(url) {
+  var m = String(url || "").match(/\$.require\(\s*["']([^"']+)["']\s*\)/);
+  return m ? m[1] : "";
+}
+/* v36 P3：详情返回里只有集数行才算一集。标题卡（movie_1_vertical_pic_blur，
+   url 是封面）、排序按钮（flex_button，url 只有 [LAZY:n]、无集数串）、
+   空白块都不是集；带 [LAZY:n]/[RULE:n] 且基地址非空、或直链、或 text 行才是。 */
+function genIsEpisodeItem(o) {
+  if (!o || typeof o !== "object") return false;
+  var url = typeof o.url === "string" ? o.url : "";
+  if (!url) return false;
+  var m = genMarkerOf(url);
+  if (m && String(m.base || "").trim() !== "") return true;
+  if (genIsDirectUrl(url)) return true;
+  var ct = o.col_type || "";
+  if (ct === "text_2" || ct === "text_4" || ct === "text_1" || ct === "movie_1_vertical_pic" || ct === "") return true;
+  return false;
+}
+/* v36 P3：执行捕获的 rule()/lazyRule() 描述符——函数源码 + 捕获时传的实参。 */
+function genInvokeCapSrc(cap) {
+  var args = [];
+  try { args = (cap && cap.args) || []; } catch (e) { args = []; }
+  return "return (" + (cap && cap.src ? cap.src : "function(){}") + ").apply(null, " + JSON.stringify(args) + ");";
+}
+/* v36 P3：跑 preRule（每源每页加载一次）。preRule 不调 setResult、不返回列表，
+   只要副作用（hosturl/imgUrl/version 进 vars；deviceCode/cookie/b/uid 进 items）。
+   失败如实抛错，不藏；成功后 st.preRuleDone 置位，后续取数直接用。 */
+function genRunPreRule(st, code) {
+  return HikerSandbox.run(code, st.vars, 30000, {
+    MY_URL: "", MY_PAGE: 1, KEY: "", resCode: "",
+    items: st.items || {}, params: {}
+  }).then(function () {
+    var lv = HikerSandbox.lastVars();
+    if (lv) st.vars = lv;
+    var li = HikerSandbox.lastItems();
+    if (li) { st.items = li; genSaveItems(st.src.id, li); }
+    var lc = HikerSandbox.lastCaptured();
+    if (lc) genMergeCaptured(st, lc);
+  });
+}
+function genEnsurePreRule(src) {
+  var st = genStateFor(src);
+  var raw = (src.def && src.def.raw) || {};
+  if (!genNeedsPreRule(raw)) return Promise.resolve(false);
+  if (st.preRuleDone) return Promise.resolve(true);
+  if (st.preRulePromise) return st.preRulePromise;
+  var code = raw.preRule;
+  if (typeof code !== "string" || !code.trim()) return Promise.reject(new Error("该规则没有 preRule"));
+  st.preRulePromise = genRunPreRule(st, code).then(function () {
+    st.preRuleDone = true;
+    st.preRulePromise = null;
+    return true;
+  }).catch(function (e) {
+    st.preRulePromise = null;
+    throw e;
+  });
+  return st.preRulePromise;
+}
 /* 在沙箱里跑一段规则 js。ctx: {url, page, key}。 */
 function genRunJs(st, code, ctx) {
   var url = ctx.url || "";
@@ -16650,11 +16776,14 @@ function genRunJs(st, code, ctx) {
     : Promise.resolve();
   return preP.then(function () {
     return HikerSandbox.run(code, st.vars, 30000, {
-      MY_URL: url, MY_PAGE: ctx.page || 1, KEY: ctx.key || "", resCode: resCode
+      MY_URL: url, MY_PAGE: ctx.page || 1, KEY: ctx.key || "", resCode: resCode,
+      items: st.items || {}, params: ctx.params || {}
     });
   }).then(function (value) {
     var lv = HikerSandbox.lastVars();
     if (lv) st.vars = lv;
+    var li = HikerSandbox.lastItems();
+    if (li) { st.items = li; genSaveItems(st.src.id, li); }
     var lc = HikerSandbox.lastCaptured();
     if (lc) genMergeCaptured(st, lc);
     if (value === null || value === undefined) {
@@ -16678,11 +16807,6 @@ function genLoadCategory(srcId, classKey, page, append) {
   var st = genStateFor(src);
   genCur = srcId;
   var raw = (src.def && src.def.raw) || {};
-  if (genNeedsPreRule(raw)) {
-    st.loading = false; st.error = "该规则需要 preRule（登录）才能取数，P3 再接";
-    renderGenBrowse(src);
-    return;
-  }
   var js = genJsOf(raw, "find_rule", "该规则没有 find_rule，取不到列表");
   if (js.err) { st.loading = false; st.error = js.err; renderGenBrowse(src); return; }
   var cat = null;
@@ -16694,7 +16818,9 @@ function genLoadCategory(srcId, classKey, page, append) {
   st.page = page; st.loading = true; st.error = ""; st.isSearch = false; st.searchNote = "";
   if (!append) st.cards = [];
   renderGenBrowse(src);
-  genRunJs(st, js.code, { url: url, page: page, key: "" }).then(function (value) {
+  genEnsurePreRule(src).then(function () { /* v36 P3：带 preRule 的规则先跑 preRule（置 hosturl/cookie），再跑 find_rule。 */
+    return genRunJs(st, js.code, { url: url, page: page, key: "" });
+  }).then(function (value) {
     var cards = [];
     for (var j = 0; j < value.length; j++) { var c = genNormCard(value[j]); if (c) cards.push(c); }
     st.cards = append ? st.cards.concat(cards) : cards;
@@ -16715,11 +16841,6 @@ function genLoadSearch(srcId, query) {
   genCur = srcId;
   var raw = (src.def && src.def.raw) || {};
   if (!q) { showToast("先输入要搜的剧名"); return; }
-  if (genNeedsPreRule(raw)) {
-    st.loading = false; st.error = "该规则需要 preRule（登录）才能取数，P3 再接";
-    renderGenBrowse(src);
-    return;
-  }
   if (typeof raw.search_url !== "string" || !raw.search_url.trim()) {
     st.loading = false; st.error = "该规则没有 search_url，搜不了";
     renderGenBrowse(src); return;
@@ -16730,7 +16851,9 @@ function genLoadSearch(srcId, query) {
   st.page = 1; st.loading = true; st.error = ""; st.isSearch = true; st.query = q; st.searchNote = "";
   st.cards = [];
   renderGenBrowse(src);
-  genRunJs(st, js.code, { url: url, page: 1, key: q }).then(function (value) {
+  genEnsurePreRule(src).then(function () { /* v36 P3：先跑 preRule，再跑 searchFind。 */
+    return genRunJs(st, js.code, { url: url, page: 1, key: q });
+  }).then(function (value) {
     var cards = [];
     for (var j = 0; j < value.length; j++) { var c = genNormCard(value[j]); if (c) cards.push(c); }
     st.cards = cards; st.hasMore = false; st.loading = false; st.error = "";
@@ -16752,15 +16875,44 @@ function genOpenRuleCard(src, st, card, marker) {
     return;
   }
   var raw = (src.def && src.def.raw) || {};
-  if (genNeedsPreRule(raw)) { showToast("该规则需要 preRule（登录），P3 再接"); return; }
   currentDetail = { title: card.title, cover: card.cover, intro: card.desc, episodes: [], generic: true, genSrc: src.id, genRef: card.ref };
   renderDetail();
   showView("detail");
-  genRunJs(st, "return (" + cap.src + ")();", { url: marker.base, page: 1, key: "" }).then(function (value) {
+  genEnsurePreRule(src).then(function () { /* v36 P3：先跑 preRule，再跑 rule() 子页。 */
+    return genRunJs(st, genInvokeCapSrc(cap), { url: marker.base, page: 1, key: "" });
+  }).then(function (value) {
     var eps = [];
-    for (var j = 0; j < value.length; j++) { var ep = genNormEp(value[j], j); if (ep) eps.push(ep); }
+    for (var j = 0; j < value.length; j++) { if (!genIsEpisodeItem(value[j])) continue; var ep = genNormEp(value[j], eps.length); if (ep) eps.push(ep); }
     if (eps.length === 0) {
       showToast("详情没有取到集数（rule() 返回空）");
+      showView("browse");
+      return;
+    }
+    if (!currentDetail || !currentDetail.generic || currentDetail.genRef !== card.ref) return;
+    currentDetail.episodes = eps;
+    renderDetail();
+  }).catch(function (e) {
+    showToast("打开失败（" + src.title + "）：" + (e instanceof Error ? e.message : String(e)));
+    showView("browse");
+  });
+}
+/* v36 P3：跑规则 pages 里的一页（如 erji 详情）。卡地址里的 ?vid= 进
+   getParam/MY_PARAMS；页规则返回的标题卡/排序钮/空白块不算集数（见 genIsEpisodeItem）。 */
+function genOpenPage(src, st, card, pageName) {
+  var raw = (src.def && src.def.raw) || {};
+  var pg = genPageOf(raw, pageName);
+  if (pg.err) { showToast(pg.err); return; }
+  currentDetail = { title: card.title, cover: card.cover, intro: card.desc, episodes: [], generic: true, genSrc: src.id, genRef: card.ref };
+  renderDetail();
+  showView("detail");
+  var params = genParamsOf(card.ref);
+  genEnsurePreRule(src).then(function () {
+    return genRunJs(st, pg.code, { url: card.ref, page: 1, key: "", params: params });
+  }).then(function (value) {
+    var eps = [];
+    for (var j = 0; j < value.length; j++) { if (!genIsEpisodeItem(value[j])) continue; var ep = genNormEp(value[j], eps.length); if (ep) eps.push(ep); }
+    if (eps.length === 0) {
+      showToast("详情没有取到集数（" + pageName + " 页返回空）");
       showView("browse");
       return;
     }
@@ -16780,18 +16932,33 @@ function genOpenCard(srcId, card) {
   var marker = genMarkerOf(card.ref || "");
   if (marker) {
     if (marker.kind === "RULE") { genOpenRuleCard(src, st, card, marker); return; }
+    if (marker.kind === "LAZY") { /* v36 P3：浏览页的 lazyRule 卡（如首页/分类切换钮）——跑它，refreshPage 时重载列表。 */
+      var lcap = (st.captured || {})["LAZY:" + marker.id];
+      if (!lcap || !lcap.src) { showToast("该卡的 lazyRule() 取数找不到了，请重新加载列表再点"); return; }
+      genEnsurePreRule(src).then(function () {
+        return genRunLazy(st, lcap, marker.base);
+      }).then(function () {
+        if (HikerSandbox.lastRefresh()) genLoadCategory(srcId, st.nav || (st.cats[0] && st.cats[0].k) || "", st.page || 1, false);
+      }).catch(function (e) {
+        showToast("打开失败（" + src.title + "）：" + (e instanceof Error ? e.message : String(e)));
+      });
+      return;
+    }
     showToast("该卡地址是 lazyRule() 取址，P2 只在集数上支持");
     return;
   }
-  if (genNeedsPreRule(raw)) { showToast("该规则需要 preRule（登录），P3 再接"); return; }
+  var req = genRequireOf(card.ref || ""); /* v36 P3：@rule=js:$.require("NAME") 走 pages 子页（如 erji 详情）。 */
+  if (req) { genOpenPage(src, st, card, req); return; }
   var js = genJsOf(raw, "detail_find_rule", "该规则没有详情取数（detail_find_rule），看不了集数");
   if (js.err) { showToast(js.err); return; }
   currentDetail = { title: card.title, cover: card.cover, intro: card.desc, episodes: [], generic: true, genSrc: srcId, genRef: card.ref };
   renderDetail();
   showView("detail");
-  genRunJs(st, js.code, { url: card.ref, page: 1, key: "" }).then(function (value) {
+  genEnsurePreRule(src).then(function () { /* v36 P3：先跑 preRule，再跑 detail_find_rule。 */
+    return genRunJs(st, js.code, { url: card.ref, page: 1, key: "" });
+  }).then(function (value) {
     var eps = [];
-    for (var j = 0; j < value.length; j++) { var ep = genNormEp(value[j], j); if (ep) eps.push(ep); }
+    for (var j = 0; j < value.length; j++) { if (!genIsEpisodeItem(value[j])) continue; var ep = genNormEp(value[j], eps.length); if (ep) eps.push(ep); }
     if (eps.length === 0) {
       showToast("详情没有取到集数（规则返回空）");
       showView("browse");
@@ -16819,6 +16986,23 @@ function genExtractMediaUrl(s) {
    这种同步写法靠它。预取失败不致命，照常跑 fn，失败时优先报取数失败。 */
 function genRunLazy(st, cap, baseUrl) {
   var fetchErr = null;
+  if (!baseUrl) { /* v36 P3：基地址为空（如首页/分类切换钮的 [LAZY:n]）——不预取，直接跑。 */
+    return HikerSandbox.run(genInvokeCapSrc(cap), st.vars, 30000, {
+      MY_URL: "", MY_PAGE: 1, KEY: "", input: "", resCode: "", syncFetch: {},
+      items: st.items || {}, params: {}
+    }).then(function (value) {
+      var lv0 = HikerSandbox.lastVars();
+      if (lv0) st.vars = lv0;
+      var li0 = HikerSandbox.lastItems();
+      if (li0) { st.items = li0; genSaveItems(st.src.id, li0); }
+      var lc0 = HikerSandbox.lastCaptured();
+      if (lc0) genMergeCaptured(st, lc0);
+      if (typeof value !== "string" || !value.trim()) {
+        throw new Error("lazyRule() 没有算出播址（返回空或不是字符串）");
+      }
+      return value.trim();
+    });
+  }
   return sandboxFetchText(baseUrl, { timeoutMs: 25000 }).then(function (text) {
     return { text: text };
   }).catch(function (e) {
@@ -16827,11 +17011,14 @@ function genRunLazy(st, cap, baseUrl) {
   }).then(function (pre) {
     var syncFetch = {};
     if (pre.text) syncFetch[baseUrl] = pre.text;
-    return HikerSandbox.run("return (" + cap.src + ")();", st.vars, 30000, {
-      MY_URL: baseUrl, MY_PAGE: 1, KEY: "", input: baseUrl, resCode: pre.text, syncFetch: syncFetch
+    return HikerSandbox.run(genInvokeCapSrc(cap), st.vars, 30000, {
+      MY_URL: baseUrl, MY_PAGE: 1, KEY: "", input: baseUrl, resCode: pre.text, syncFetch: syncFetch,
+      items: st.items || {}, params: genParamsOf(baseUrl)
     }).then(function (value) {
       var lv = HikerSandbox.lastVars();
       if (lv) st.vars = lv;
+      var li = HikerSandbox.lastItems();
+      if (li) { st.items = li; genSaveItems(st.src.id, li); }
       var lc = HikerSandbox.lastCaptured();
       if (lc) genMergeCaptured(st, lc);
       if (typeof value !== "string" || !value.trim()) {
@@ -17239,6 +17426,243 @@ function bindHubStatic() {
    主线程只暴露最小桥：fetchText（走页面取数）、getVar / setVar、setResult。
    本期只搭架子、不接规则执行（P1 才把导入的规则喂进来）。
    执行超时可终止：超时后 Worker 直接 terminate，主线程拒掉 pending。 */
+/* ---------------- v36 P3：Packages 垫片（纯 JS 同步 AES-256-GCM） ----------------
+   规则的 decryptText 用 Hiker/Java 桥（Packages.javax.crypto.Cipher 等）解密
+   AES-GCM 密文（如视频详情 JSON）。浏览器 Worker 里没有 Packages、WebCrypto 又
+   是异步的，规则却是同步调的，所以这里给一份纯 JS 同步实现（S-box 程序生成、
+   GHASH、tag 校验，错 key 即抛）。只在 Worker 里用：定义在主线程、toString 后
+   拼进 Worker 源码（见 ensure 里 Blob 创建处）。已用 Node crypto 对过真密文。 */
+// v36 P3: pure-JS synchronous AES-256-GCM decrypt (for the Worker's Packages shim).
+// Written from first principles (generated S-box, GF math) so it can run
+// synchronously inside the sandbox where WebCrypto (async) is unusable.
+// Ground truth: Node crypto AES-256-GCM on the real 新云帧享 video ciphertext.
+// Verified: real ciphertext decrypts identically to Node crypto; wrong key throws.
+function __v36PackagesShim() {
+  // ---------- GF(2^8) ----------
+  function gfMul(a, b) {
+    var p = 0;
+    for (var i = 0; i < 8; i++) {
+      if (b & 1) p ^= a;
+      var hi = a & 0x80;
+      a = (a << 1) & 0xff;
+      if (hi) a ^= 0x1b;
+      b >>= 1;
+    }
+    return p;
+  }
+  function gfInv(a) {
+    if (a === 0) return 0;
+    var r = 1;
+    for (var i = 0; i < 254; i++) r = gfMul(r, a);
+    return r;
+  }
+  function rotl8(x, n) { return ((x << n) | (x >> (8 - n))) & 0xff; }
+  var SBOX = new Array(256);
+  (function () {
+    for (var i = 0; i < 256; i++) {
+      var inv = gfInv(i);
+      SBOX[i] = (inv ^ rotl8(inv, 1) ^ rotl8(inv, 2) ^ rotl8(inv, 3) ^ rotl8(inv, 4) ^ 0x63) & 0xff;
+    }
+  })();
+  var RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36, 0x6c, 0xd8, 0xab, 0x4d];
+  // ---------- AES-256 encrypt (single 16-byte block) ----------
+  function aes256EncryptBlock(keyBytes, block) {
+    // key expansion: 60 words
+    var w = new Array(60);
+    for (var i = 0; i < 8; i++) {
+      w[i] = (keyBytes[4 * i] << 24) | (keyBytes[4 * i + 1] << 16) | (keyBytes[4 * i + 2] << 8) | keyBytes[4 * i + 3];
+    }
+    for (var k = 8; k < 60; k++) {
+      var t = w[k - 1];
+      if (k % 8 === 0) {
+        t = ((SBOX[(t >> 16) & 0xff] << 24) | (SBOX[(t >> 8) & 0xff] << 16) | (SBOX[t & 0xff] << 8) | SBOX[(t >> 24) & 0xff]) ^ (RCON[k / 8 - 1] << 24);
+      } else if (k % 8 === 4) {
+        t = (SBOX[(t >> 24) & 0xff] << 24) | (SBOX[(t >> 16) & 0xff] << 16) | (SBOX[(t >> 8) & 0xff] << 8) | SBOX[t & 0xff];
+      }
+      w[k] = (w[k - 8] ^ t) >>> 0;
+    }
+    // state: s[r + 4c] = block[4c + r] (column-major)
+    var s = new Array(16);
+    for (var j = 0; j < 16; j++) s[j] = block[j];
+    function addRoundKey(round) {
+      for (var c = 0; c < 4; c++) {
+        var word = w[round * 4 + c];
+        s[4 * c] ^= (word >>> 24) & 0xff;
+        s[4 * c + 1] ^= (word >>> 16) & 0xff;
+        s[4 * c + 2] ^= (word >>> 8) & 0xff;
+        s[4 * c + 3] ^= word & 0xff;
+      }
+    }
+    function subBytes() { for (var q = 0; q < 16; q++) s[q] = SBOX[s[q]]; }
+    function shiftRows() {
+      var t = s.slice();
+      for (var r = 0; r < 4; r++) {
+        for (var c = 0; c < 4; c++) s[r + 4 * c] = t[r + 4 * ((c + r) % 4)];
+      }
+    }
+    function mixColumns() {
+      for (var c = 0; c < 4; c++) {
+        var a0 = s[4 * c], a1 = s[4 * c + 1], a2 = s[4 * c + 2], a3 = s[4 * c + 3];
+        s[4 * c] = gfMul(a0, 2) ^ gfMul(a1, 3) ^ a2 ^ a3;
+        s[4 * c + 1] = a0 ^ gfMul(a1, 2) ^ gfMul(a2, 3) ^ a3;
+        s[4 * c + 2] = a0 ^ a1 ^ gfMul(a2, 2) ^ gfMul(a3, 3);
+        s[4 * c + 3] = gfMul(a0, 3) ^ a1 ^ a2 ^ gfMul(a3, 2);
+      }
+    }
+    addRoundKey(0);
+    for (var round = 1; round < 14; round++) { subBytes(); shiftRows(); mixColumns(); addRoundKey(round); }
+    subBytes(); shiftRows(); addRoundKey(14);
+    return s;
+  }
+  // ---------- GHASH (GF(2^128)) ----------
+  function gf128Mul(x, y) {
+    // x, y: 16-byte big-endian arrays. Returns 16-byte array.
+    var z = new Array(16).fill(0);
+    var v = y.slice();
+    for (var i = 0; i < 128; i++) {
+      var bit = (x[Math.floor(i / 8)] >> (7 - (i % 8))) & 1;
+      if (bit) for (var j = 0; j < 16; j++) z[j] ^= v[j];
+      var lsb = v[15] & 1;
+      for (var k = 15; k > 0; k--) v[k] = (v[k] >> 1) | ((v[k - 1] & 1) << 7);
+      v[0] >>= 1;
+      if (lsb) v[0] ^= 0xe1;
+    }
+    return z;
+  }
+  function ghash(h, data) {
+    // data: Uint8Array (ciphertext, no tag). Returns 16-byte tag contribution.
+    var y = new Array(16).fill(0);
+    var full = Math.floor(data.length / 16);
+    for (var b = 0; b < full; b++) {
+      var blk = new Array(16);
+      for (var i = 0; i < 16; i++) blk[i] = data[b * 16 + i];
+      for (var j = 0; j < 16; j++) blk[j] ^= y[j];
+      y = gf128Mul(blk, h);
+    }
+    var rem = data.length % 16;
+    if (rem) {
+      var blk2 = new Array(16).fill(0);
+      for (var i2 = 0; i2 < rem; i2++) blk2[i2] = data[full * 16 + i2];
+      for (var j2 = 0; j2 < 16; j2++) blk2[j2] ^= y[j2];
+      y = gf128Mul(blk2, h);
+    }
+    // length block: [aadBits=0 (8 bytes BE)] [ctBits (8 bytes BE)].
+    // ct length < 2^32 bits here, so only the low 4 bytes are non-zero.
+    var lb = new Array(16).fill(0);
+    var bits = data.length * 8;
+    lb[12] = (bits >>> 24) & 0xff;
+    lb[13] = (bits >>> 16) & 0xff;
+    lb[14] = (bits >>> 8) & 0xff;
+    lb[15] = bits & 0xff;
+    for (var j3 = 0; j3 < 16; j3++) lb[j3] ^= y[j3];
+    y = gf128Mul(lb, h);
+    return y;
+  }
+  // ---------- AES-256-GCM decrypt (no AAD), throws on tag mismatch ----------
+  function aesGcmDecrypt(keyBytes, iv12, encWithTag) {
+    if (iv12.length !== 12) throw new Error("GCM IV 必须是 12 字节");
+    if (encWithTag.length < 16) throw new Error("密文太短");
+    var ct = encWithTag.subarray(0, encWithTag.length - 16);
+    var tag = encWithTag.subarray(encWithTag.length - 16);
+    var h = aes256EncryptBlock(keyBytes, new Array(16).fill(0));
+    // J0 = iv || 0x00000001
+    var j0 = new Array(16).fill(0);
+    for (var i = 0; i < 12; i++) j0[i] = iv12[i];
+    j0[15] = 1;
+    // CTR decrypt: counter = J0 with last 32 bits incremented (big-endian)
+    var out = new Uint8Array(ct.length);
+    var ctr = j0.slice();
+    var nblocks = Math.ceil(ct.length / 16);
+    for (var b = 0; b < nblocks; b++) {
+      // increment counter (last 32 bits, big-endian), starting from J0+1
+      var carry = 1;
+      for (var q = 15; q >= 12; q--) {
+        var sum = ctr[q] + carry;
+        ctr[q] = sum & 0xff;
+        carry = sum > 0xff ? 1 : 0;
+      }
+      var ks = aes256EncryptBlock(keyBytes, ctr);
+      var off = b * 16;
+      for (var k = 0; k < 16 && off + k < ct.length; k++) out[off + k] = ct[off + k] ^ ks[k];
+    }
+    // verify tag: GHASH(ct) XOR AES_K(J0)
+    var s = ghash(h, ct);
+    var ej0 = aes256EncryptBlock(keyBytes, j0);
+    for (var t = 0; t < 16; t++) {
+      if ((s[t] ^ ej0[t]) !== tag[t]) throw new Error("GCM tag 不匹配（密钥不对或数据损坏）");
+    }
+    return out;
+  }
+  // ---------- Java facades used by the rule's decryptText ----------
+  function b64decode(str) {
+    var clean = String(str).replace(/\s+/g, "");
+    var bin = atob(clean);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i) & 0xff;
+    return out;
+  }
+  function JString(a, enc) {
+    if (typeof a === "string") { this._s = a; this._bytes = null; }
+    else { this._bytes = a; this._s = null; }
+    this._enc = enc || "UTF-8";
+  }
+  JString.prototype.getBytes = function () {
+    if (this._bytes) return this._bytes;
+    return new TextEncoder().encode(this._s);
+  };
+  JString.prototype.toString = function () {
+    if (this._s !== null && this._s !== undefined) return this._s;
+    return new TextDecoder("utf-8").decode(this._bytes);
+  };
+  function SecretKeySpec(bytes) { this._bytes = bytes; }
+  function GCMParameterSpec(tagBits, iv) { this._tagBits = tagBits; this._iv = iv; }
+  function CipherInstance() { this._key = null; this._iv = null; }
+  CipherInstance.prototype.init = function (mode, keySpec, gcmSpec) {
+    this._mode = mode;
+    this._key = keySpec._bytes;
+    this._iv = gcmSpec._iv;
+  };
+  CipherInstance.prototype.doFinal = function (enc) {
+    if (this._mode !== 2) throw new Error("只支持 DECRYPT_MODE");
+    var keyArr = this._key;
+    // key may be a Uint8Array (from JString.getBytes) or a plain array
+    var kb = new Array(keyArr.length);
+    for (var i = 0; i < keyArr.length; i++) kb[i] = keyArr[i] & 0xff;
+    var ivArr = this._iv;
+    var iv = new Array(ivArr.length);
+    for (var j = 0; j < ivArr.length; j++) iv[j] = ivArr[j] & 0xff;
+    var encArr = enc;
+    var eb = new Uint8Array(encArr.length);
+    for (var k = 0; k < encArr.length; k++) eb[k] = encArr[k] & 0xff;
+    return aesGcmDecrypt(kb, iv, eb);
+  };
+  var Cipher = {
+    DECRYPT_MODE: 2,
+    ENCRYPT_MODE: 1,
+    getInstance: function () { return new CipherInstance(); },
+  };
+  var Arrays = {
+    copyOfRange: function (arr, from, to) {
+      var out = new Array(to - from);
+      for (var i = from; i < to; i++) out[i - from] = arr[i];
+      return out;
+    },
+  };
+  return {
+    android: { util: { Base64: { decode: function (s) { return b64decode(s); } } } },
+    java: {
+      util: { Arrays: Arrays },
+      lang: { String: JString },
+    },
+    javax: {
+      crypto: {
+        Cipher: Cipher,
+        spec: { SecretKeySpec: SecretKeySpec, GCMParameterSpec: GCMParameterSpec },
+      },
+    },
+  };
+}
+
 var HikerSandbox = (function () {
   var WORKER_SRC = [
     "\"use strict\";",
@@ -17251,6 +17675,9 @@ var HikerSandbox = (function () {
     "var __captured = {};",
     "var __capSeq = 0; /* v20 P2：单调递增、不随 run 重置——捕获 id 跨 run 唯一，引擎按 kind:id 存，列表 run 与子页 run 的描述符不再互相覆盖。 */",
     "var __syncFetch = {}; /* v20 P2：lazyRule 执行时预取文本的同步返回表（见 run 里 __syncFetch 赋值与 fetchText）。 */",
+    "var __items = {}; /* v36 P3：getItem/setItem 的持久存储（按源隔离，主线程经 ctx.items 传入、经 result.items 收回、存 localStorage）。 */",
+    "var __params = {}; /* v36 P3：getParam/MY_PARAMS 的页参数（如 ?vid=，主线程经 ctx.params 传入）。 */",
+    "var __refresh = false; /* v36 P3：refreshPage() 置位，主线程读回后重载列表。 */",
     "function __callMain(msg) {",
     "  return new Promise(function (res) {",
     "    var id = ++__seq;",
@@ -17259,13 +17686,66 @@ var HikerSandbox = (function () {
     "    self.postMessage(msg);",
     "  });",
     "}",
-    "function fetchText(url, opts) {",
+    "function __syncThenable(text) { /* v36 P3：同步字符串 + .then/.catch——Hiker 同步写法与 P1 的 request().then() 两种风格都通。 */",
+    "  var s = new String(text);",
+    "  s.then = function (onF, onR) {",
+    "    try { var v = onF ? onF(String(s)) : String(s); return Promise.resolve(v); }",
+    "    catch (e) { if (onR) { try { return Promise.resolve(onR(e)); } catch (e2) { return Promise.reject(e2); } } return Promise.reject(e); }",
+    "  };",
+    "  s.catch = function (onR) { return Promise.resolve(String(s)); };",
+    "  return s;",
+    "}",
+    "function __parseSuffix(raw) { /* v36 P3：海阔请求后缀 ;get;UTF-8;{...} 解析（与主线程 parseGenReqSuffix 同款）。 */",
+    "  var s = String(raw == null ? \"\" : raw);",
+    "  var i1 = s.indexOf(\";\");",
+    "  if (i1 < 0) return { url: s, opts: {} };",
+    "  var after = s.slice(i1 + 1);",
+    "  var meth = after.split(\";\")[0].trim().toLowerCase();",
+    "  if ([\"get\", \"post\", \"put\", \"delete\", \"head\", \"patch\"].indexOf(meth) < 0) return { url: s, opts: {} };",
+    "  var rest = after.slice(meth.length + 1);",
+    "  var i2 = rest.indexOf(\";\");",
+    "  var jsonPart = i2 >= 0 ? rest.slice(i2 + 1) : \"\";",
+    "  var opts = { method: meth.toUpperCase() };",
+    "  if (jsonPart) {",
+    "    var j;",
+    "    try { j = JSON.parse(jsonPart); } catch (e) { throw new Error(\"请求后缀 JSON 解析失败：\" + (e.message || String(e))); }",
+    "    if (j && typeof j === \"object\") {",
+    "      if (j.headers && typeof j.headers === \"object\") opts.headers = j.headers;",
+    "      if (j.body !== undefined) opts.body = j.body;",
+    "      if (typeof j.method === \"string\" && j.method) opts.method = j.method.toUpperCase();",
+    "    }",
+    "  }",
+    "  return { url: s.slice(0, i1), opts: opts };",
+    "}",
+    "function __syncXhr(method, url, headers, body) { /* v36 P3：Worker 里同步 XHR（主线程禁同步、Worker 允许）。 */",
+    "  var xhr = new XMLHttpRequest();",
+    "  xhr.open(method, url, false);",
+    "  xhr.timeout = 25000;",
+    "  var k;",
+    "  for (k in headers) { try { xhr.setRequestHeader(k, String(headers[k])); } catch (e) {} }",
+    "  try { xhr.send(body == null ? null : body); } catch (e) { throw new Error(\"取数失败：\" + (e.message || String(e))); }",
+    "  if (xhr.status === 0) throw new Error(\"取数失败：网络错误或跨域被拦（\" + String(url).slice(0, 80) + \")\");",
+    "  if (xhr.status < 200 || xhr.status >= 300) throw new Error(\"HTTP \" + xhr.status);",
+    "  return xhr.responseText;",
+    "}",
+    "function fetchText(url, opts) { /* v36 P3：同步取数（Hiker 的 request() 是同步的）。先查 __syncFetch 预取表，再同步 XHR；返回 thenable 字符串。 */",
     "  var u = String(url);",
-    "  if (u in __syncFetch) return __syncFetch[u]; /* v20 P2：lazyRule 同步取址——对预取地址直接返回文本，支持规则里 String(fetch(input)) 这种同步写法。 */",
-    "  return __callMain({ type: \"fetch\", url: u, opts: opts || {} }).then(function (r) {",
-    "    if (!r.ok) throw new Error(r.error || \"取数失败\");",
-    "    return r.text;",
-    "  });",
+    "  if (u in __syncFetch) return __syncThenable(__syncFetch[u]);",
+    "  var p = __parseSuffix(u);",
+    "  var o = opts || {};",
+    "  var method = (o.method || p.opts.method || \"GET\").toUpperCase();",
+    "  var headers = {};",
+    "  var k;",
+    "  if (p.opts.headers) for (k in p.opts.headers) headers[k] = p.opts.headers[k];",
+    "  if (o.headers) for (k in o.headers) headers[k] = o.headers[k];",
+    "  var body = o.body !== undefined ? o.body : p.opts.body;",
+    "  if (body !== undefined && body !== null && typeof body !== \"string\") {",
+    "    var ct = \"\";",
+    "    for (var ck in headers) if (String(ck).toLowerCase() === \"content-type\") ct = String(headers[ck]);",
+    "    if (/application\\/json/i.test(ct)) body = JSON.stringify(body);",
+    "    else { var parts = []; for (var bk in body) parts.push(encodeURIComponent(bk) + \"=\" + encodeURIComponent(body[bk] == null ? \"\" : String(body[bk]))); if (!ct) headers[\"Content-Type\"] = \"application/x-www-form-urlencoded\"; body = parts.join(\"&\"); }",
+    "  }",
+    "  return __syncThenable(__syncXhr(method, p.url, headers, body));",
     "}",
     "function request(url, opts) { return fetchText(url, opts); }",
     "function post(url, opts) {",
@@ -17279,23 +17759,32 @@ var HikerSandbox = (function () {
     "function getVar(k, d) { return (k in __vars) ? __vars[k] : (d === undefined ? \"\" : d); }",
     "function putVar(k, v) { __vars[k] = v; }",
     "function setVar(k, v) { __vars[k] = v; }",
+    "function getItem(k, d) { return (k in __items) ? __items[k] : (d === undefined ? \"\" : d); } /* v36 P3：Hiker 持久存储（主线程按源隔离、存 localStorage）。 */",
+    "function setItem(k, v) { __items[k] = String(v); }",
+    "function getMyVar(k, d) { return getVar(k, d); } /* v36 P3：与 getVar/putVar 同一个 vars 表。 */",
+    "function putMyVar(k, v) { putVar(k, v); }",
+    "function getParam(k, d) { return (k in __params) ? __params[k] : (d === undefined ? \"\" : d); } /* v36 P3：页参数（如 ?vid=）。 */",
+    "var storage0 = { getMyVar: getVar, putMyVar: putVar, getVar: getVar, putVar: putVar }; /* v36 P3：Hiker storage0（与 vars 同表）。 */",
+    "function refreshPage() { __refresh = true; } /* v36 P3：规则要求重载当前列表（如首页/分类切换）。 */",
     "function getResCode() { return __resCode; }",
     "function setResult(v) {",
     "  if (__done[__runId]) return;",
     "  __done[__runId] = true;",
-    "  self.postMessage({ type: \"result\", id: __runId, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars });",
+    "  self.postMessage({ type: \"result\", id: __runId, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, refresh: __refresh });",
     "}",
     "function $(sel) {",
     "  function cap(kind, fn) {",
     "    var id = ++__capSeq;",
     "    var src = \"\";",
     "    try { src = fn.toString(); } catch (e) { src = \"\"; }",
-    "    __captured[id] = { kind: kind, src: src, sel: String(sel) };",
+    "    var args = []; /* v36 P3：.rule()/.lazyRule(fn, ...args) 的实参（如 host、VUK_KEY、MID8），执行时回传。 */",
+    "    try { args = JSON.parse(JSON.stringify(Array.prototype.slice.call(arguments, 2))); } catch (e) { args = []; }",
+    "    __captured[id] = { kind: kind, src: src, sel: String(sel), args: args };",
     "    return \"[\" + (kind === \"rule\" ? \"RULE\" : \"LAZY\") + \":\" + id + \"]\";",
     "  }",
     "  var o = {",
-    "    rule: function (fn) { return cap(\"rule\", fn); },",
-    "    lazyRule: function (fn) { return cap(\"lazy\", fn); }",
+    "    rule: function (fn) { return cap.apply(null, [\"rule\"].concat(Array.prototype.slice.call(arguments))); },",
+    "    lazyRule: function (fn) { return cap.apply(null, [\"lazy\"].concat(Array.prototype.slice.call(arguments))); }",
     "  };",
     "  return new Proxy(o, { get: function (t, p) {",
     "    if (p === \"then\") return undefined;",
@@ -17316,18 +17805,21 @@ var HikerSandbox = (function () {
     "  __runId = m.id;",
     "  __done[m.id] = false;",
     "  __vars = m.vars || {};",
+    "  __items = (m.ctx && m.ctx.items) || {};",
+    "  __params = (m.ctx && m.ctx.params) || {};",
+    "  __refresh = false;",
     "  __resCode = (m.ctx && typeof m.ctx.resCode === \"string\") ? m.ctx.resCode : \"\";",
     "  __syncFetch = (m.ctx && m.ctx.syncFetch) || {};",
     "  __captured = {};",
     "  var __ctx = m.ctx || {};",
     "  try {",
-    "    var fn = new Function(\"fetchText\", \"request\", \"post\", \"fetch\", \"getVar\", \"putVar\", \"setVar\", \"setResult\", \"getResCode\", \"MY_URL\", \"MY_PAGE\", \"KEY\", \"$\", \"input\", m.code);",
-    "    var r = fn(fetchText, request, post, fetch, getVar, putVar, setVar, setResult, getResCode, __ctx.MY_URL || \"\", __ctx.MY_PAGE || 1, __ctx.KEY || \"\", $, __ctx.input || \"\"); /* v20 P2：input = lazyRule 的取址对象地址（Hiker 语义）。 */",
+    "    var fn = new Function(\"fetchText\", \"request\", \"post\", \"fetch\", \"getVar\", \"putVar\", \"setVar\", \"setResult\", \"getResCode\", \"MY_URL\", \"MY_PAGE\", \"KEY\", \"$\", \"input\", \"getItem\", \"setItem\", \"getMyVar\", \"putMyVar\", \"getParam\", \"MY_PARAMS\", \"storage0\", \"refreshPage\", m.code);",
+    "    var r = fn(fetchText, request, post, fetch, getVar, putVar, setVar, setResult, getResCode, __ctx.MY_URL || \"\", __ctx.MY_PAGE || 1, __ctx.KEY || \"\", $, __ctx.input || \"\", getItem, setItem, getMyVar, putMyVar, getParam, __params, storage0, refreshPage); /* v20 P2：input = lazyRule 的取址对象地址（Hiker 语义）。v36 P3：getItem/setItem/getMyVar/putMyVar/getParam/MY_PARAMS/storage0/refreshPage。 */",
     "    if (r && typeof r.then === \"function\") {",
     "      r.then(function (v) {",
     "        if (__done[m.id]) return;",
     "        __done[m.id] = true;",
-    "        self.postMessage({ type: \"result\", id: m.id, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars });",
+    "        self.postMessage({ type: \"result\", id: m.id, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, refresh: __refresh });",
     "      }, function (err) {",
     "        if (__done[m.id]) return;",
     "        __done[m.id] = true;",
@@ -17335,7 +17827,7 @@ var HikerSandbox = (function () {
     "      });",
     "    } else if (!__done[m.id]) {",
     "      __done[m.id] = true;",
-    "      self.postMessage({ type: \"result\", id: m.id, ok: true, value: (r === undefined ? null : r), captured: __captured, vars: __vars });",
+    "      self.postMessage({ type: \"result\", id: m.id, ok: true, value: (r === undefined ? null : r), captured: __captured, vars: __vars, items: __items, refresh: __refresh });",
     "    }",
     "  } catch (err) {",
     "    if (__done[m.id]) return;",
@@ -17346,10 +17838,10 @@ var HikerSandbox = (function () {
     "self.postMessage({ type: \"ready\" });"
   ].join("\n");
   var worker = null, seq = 0, pending = {}, ready = false, readyWaiters = [];
-  var lastCaptured = {}, lastVars = null;
+  var lastCaptured = {}, lastVars = null, lastItems = null, lastRefresh = false; /* v36 P3 */
   function ensure() {
     if (worker) return worker;
-    var blob = new Blob([WORKER_SRC], { type: "text/javascript" });
+    var blob = new Blob([WORKER_SRC + "\nvar Packages = (" + __v36PackagesShim.toString() + ")();"], { type: "text/javascript" }); /* v36 P3：Packages 垫片（同步 AES-GCM）拼进 Worker。 */
     worker = new Worker(URL.createObjectURL(blob));
     ready = false;
     worker.onmessage = function (e) {
@@ -17370,7 +17862,7 @@ var HikerSandbox = (function () {
         if (!pr) return;
         delete pending[m.id];
         clearTimeout(pr.timer);
-        if (m.ok) { lastCaptured = m.captured || {}; lastVars = m.vars || null; }
+        if (m.ok) { lastCaptured = m.captured || {}; lastVars = m.vars || null; lastItems = m.items || null; lastRefresh = !!m.refresh; }
         if (m.ok) pr.resolve(m.value); else pr.reject(new Error(m.error || "沙箱执行失败"));
         return;
       }
@@ -17405,7 +17897,7 @@ var HikerSandbox = (function () {
     ensure();
     var id = ++seq;
     var ms = timeoutMs || 30000;
-    lastCaptured = {}; lastVars = null;
+    lastCaptured = {}; lastVars = null; lastItems = null; lastRefresh = false;
     return whenReady().then(function () {
       return new Promise(function (resolve, reject) {
         var timer = setTimeout(function () {
@@ -17426,7 +17918,9 @@ var HikerSandbox = (function () {
   }
   return { run: run, ping: ping, terminate: terminate, ensure: ensure,
     lastCaptured: function () { return lastCaptured; },
-    lastVars: function () { return lastVars; } };
+    lastVars: function () { return lastVars; },
+    lastItems: function () { return lastItems; },
+    lastRefresh: function () { return lastRefresh; } };
 })();
 
 /* ---------------- 清单 ---------------- */
