@@ -471,7 +471,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 40;
+var PLUGIN_VERSION = 41;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -15348,7 +15348,13 @@ function pokeControls() {
   armHideTimer();
 }
 
+/* v41：中央加载文字上限——换集后加载文字最长盖 20 秒，超时即清（取址/取流
+   慢时文字本应随起播消失，但起播事件没来时它会无限盖着）。只管中央提示
+   的显示，不管播放本身；每次重画都重新计时。 */
+var centerLoadTimer = 0;
+var centerLoadStamp = "";
 function renderCenter() {
+  clearTimeout(centerLoadTimer);
   var E = playerEls();
   var c = E.center;
   c.innerHTML = "";
@@ -15377,6 +15383,13 @@ function renderCenter() {
   }
   if (player.loadState) {
     c.appendChild(el("div", "center-load", player.loadState));
+    centerLoadStamp = player.loadState;
+    centerLoadTimer = setTimeout(function () {
+      if (player.loadState && player.loadState === centerLoadStamp) {
+        player.loadState = "";
+        renderCenter();
+      }
+    }, 20000);
     return;
   }
   if (!player.playing) {
@@ -15582,12 +15595,31 @@ function nativeKickPlay(video) {
   return p;
 }
 
-function loadNative() {
+/* v41 (HLS 和红果同款)：有数据才起播。红果 MSE 在第 2 次视频 SB updateend
+   （init + 首个媒体段已 append）才调 nativeKickPlay；HLS 原先在完全没数据时
+   就调（loadNative 设 src 后立即、MANIFEST_PARSED 后立即）。手机平台播放器在无数据时起播、
+   同步解音贴不上去时，声道会一直静音。等有数据（canplay）再调，起播与解音同一时刻，方与红果一致。
+   只用于 HLS 两路；mp4 直链与红果不动。 */
+function kickNativeWhenReady(video, token) {
+  if (!video) return;
+  var kick = function () {
+    if (token !== player.loadToken) return;
+    var p = nativeKickPlay(video);
+    if (p) p.catch(function () { player.needGesture = true; renderCenter(); });
+  };
+  if (video.readyState >= 3) { kick(); return; }
+  video.addEventListener("canplay", function h() { kick(); }, { once: true });
+}
+
+function loadNative(waitForData) {
   var E = playerEls();
   var v = E.video;
   v.src = player.sources[player.srcIdx] || "";
   v.load();
   /* v28：原生默认静音起播 + 同步自动解音（nativeKickPlay），手势过期也不被拦。 */
+  /* v41：HLS 与红果同款——有数据才起播（kickNativeWhenReady）；mp4 直链
+     不传 waitForData，走原先的立即起播，不动。 */
+  if (waitForData) { kickNativeWhenReady(v, player.loadToken); return; }
   var p = nativeKickPlay(v);
   if (p) p.catch(function () { player.needGesture = true; renderCenter(); });
 }
@@ -15826,7 +15858,14 @@ function bindPlayer() {
   E.canvas.addEventListener("click", onStageTap);
   var onVidTime = function () {
     var v = E.video;
-    if (!v.paused && v.currentTime > 0) hideCenterBtn();
+    if (!v.paused && v.currentTime > 0) {
+      hideCenterBtn();
+      /* v41：有时钟走字 = 视频真在播，中央加载文字必是陈旧的（playing 事件
+         已触发过、player.playing 已是 true 时 setPlaying 不再重画，旧文字
+         就一直盖着）。timeupdate 只在时间变化时才触发，卡住的 seek 不会
+         误清真正还在加载的提示。 */
+      if (player.loadState) { player.loadState = ""; renderCenter(); }
+    }
     if (!player.dragging) player.time = v.currentTime;
     if (Number.isFinite(v.duration) && v.duration > 0) player.duration = v.duration;
     setPlaying(!v.paused);
@@ -15834,11 +15873,19 @@ function bindPlayer() {
   };
   E.video.addEventListener("play", function () { setPlaying(true); hideCenterBtn(); });
   E.video.addEventListener("playing", function () {
+    /* v41：视频已在播——任何中央加载文字都是陈旧的，立即清掉。setPlaying
+       只在状态变化时才 renderCenter；playing 已是 true 时它不再重画，
+       旧文字会一直盖在画面上（“下一集中央提示迟迟不散”）。 */
+    var hadLoadText = !!player.loadState;
+    if (hadLoadText) player.loadState = "";
     setPlaying(true); setAudioStatus("ok"); hideCenterBtn();
-    /* v28：原生路自动解音兜底（与 WASM "playing" 处理器同款；同步解音
-       已在 nativeKickPlay 里做，这里只防 play() 时还没解上的情况。
-       每集只自动一次，尊重用户显式静音）。 */
-    if (!player._nativeAutoUnmuted && E.video.muted && !player._fbUserMuted) {
+    if (hadLoadText) renderCenter();
+    /* v41：原生路自动解音兜底——不再以 _nativeAutoUnmuted 为门。nativeKickPlay
+       已把它置 true，若手机平台播放器在起播时又把静音贴回去，这道兜底原先
+       永远跑不到；现只要在播仍静音且非用户显式静音就解开（与 WASM kickAudio
+       的“在播仍静音即解音”同款；每集只自动一次仍由 muted=false 本身保证，
+       解开后条件即不再成立）。 */
+    if (E.video.muted && !player._fbUserMuted) {
       player._nativeAutoUnmuted = true;
       E.video.muted = false;
       player.muted = false;
@@ -17096,7 +17143,7 @@ function genPlayDirectUrl(url, token) {
   player.sources = [url];
   player.srcIdx = 0;
   if (cmsIsHlsUrl(url)) {
-    if (cmsCanPlayHlsNative()) { setMode("native"); loadNative(); }
+    if (cmsCanPlayHlsNative()) { setMode("native"); loadNative(true); } /* v41：HLS 有数据才起播 */
     else { cmsLoadHls(url, token); }
     return Promise.resolve();
   }
@@ -18424,9 +18471,9 @@ function cmsLoadHls(url, token) {
       if (token !== player.loadToken) return;
       player.loadState = "";
       var v = playerEls().video;
-      /* v28：原生默认静音起播 + 同步自动解音（nativeKickPlay）。 */
-      var p = nativeKickPlay(v);
-      if (p) p.catch(function () { player.needGesture = true; renderCenter(); });
+      /* v41：HLS 与红果同款——清单到了不等于有数据，等 canplay 再起播
+         （kickNativeWhenReady；v28 的静音起播+同步解音仍在里面）。 */
+      kickNativeWhenReady(v, token);
       renderCenter();
     });
     cmsSetHlsMode();
@@ -18467,7 +18514,7 @@ function cmsLoadCurrentEpisode(token) {
   if (cmsIsHlsUrl(url)) {
     if (cmsCanPlayHlsNative()) {
       setMode("native");
-      loadNative();
+      loadNative(true); /* v41：HLS 有数据才起播 */
     } else {
       cmsLoadHls(url, token);
     }
