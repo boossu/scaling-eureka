@@ -471,7 +471,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 38;
+var PLUGIN_VERSION = 39;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -17131,7 +17131,11 @@ function renderGenCardsInto(list, st, src) {
      playback see the same data as v36. Selected state (<b>/<strong>) is
      likewise detected at render time from the raw title. Tapping a chip
      still goes through genOpenCard (same path as before). Items with a cover
-     or a desc are content cards, rendered as before. */
+     or a desc are content cards, rendered as before.
+     v39: poster titles/descs are ALSO stripped at RENDER TIME ONLY -- the
+     首页/分类 nav cards carry the same <b>/<font> markup in their titles
+     and showed it literally (the exact complaint). Card objects untouched;
+     genOpenCard still gets the raw card, so detail/playback see v35 data. */
   var chips = [], posters = [];
   for (var i = 0; i < st.cards.length; i++) {
     var c = st.cards[i];
@@ -17152,10 +17156,10 @@ function renderGenCardsInto(list, st, src) {
   posters.forEach(function (card) {
     var b = el("button", "v-card");
     b.type = "button";
-    b.appendChild(coverEl(card.cover, card.title, "v-cover"));
+    b.appendChild(coverEl(card.cover, genStripHtml(card.title), "v-cover"));
     var meta = el("span", "v-meta");
-    meta.appendChild(el("span", "v-title", card.title));
-    if (card.desc) meta.appendChild(el("span", "v-desc", card.desc));
+    meta.appendChild(el("span", "v-title", genStripHtml(card.title)));
+    if (card.desc) meta.appendChild(el("span", "v-desc", genStripHtml(card.desc)));
     b.appendChild(meta);
     b.addEventListener("click", function () { genOpenCard(src.id, card); });
     list.appendChild(b);
