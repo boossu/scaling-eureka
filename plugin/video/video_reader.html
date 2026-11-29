@@ -471,7 +471,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 39;
+var PLUGIN_VERSION = 40;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -13871,6 +13871,36 @@ function getHevcDecoder() {
 
 function hevcSleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
+/* v40 (QQ模式)：WASM 回落音频的手势内解锁。
+   此前回落音频元素只在 prepareAudioEarly（异步取流之后、手势已过期）才 new Audio()
+   创建、从未被点按手势解锁，首集 play() 全靠静音起播+同步解音硬撑，手机 WebView
+   上首集无声（v32/v33 的复用只在播放器会话内、元素本身仍是取流后才建）。
+   改成：在用户点按手势里（点剧卡进详情自动播、或点集）先建元素并不静音播一段
+   无声音频解锁，prepareAudioEarly 直接复用该已解锁元素，只换 src 不重建
+   （v32/v33 同款：一个元素、手势解锁、跨集复用）。原生 MSE 路不动。 */
+var _FB_SILENT_WAV = "data:audio/wav;base64,UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YSADAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgA==";
+var _fbUnlockedAudio = null;
+function unlockFallbackAudioInGesture() {
+  try {
+    if (!_fbUnlockedAudio) {
+      /* v40：只在真正需要时才解锁——已有回落音频元素（跨集复用中、早已解锁）
+         时无需再建；自动续播（ended 事件、无手势）时也无需再建，无手势的不静音
+         play 会被拦（徒增 block），直接跳过。 */
+      if (typeof player !== "undefined" && player.fallback && player.fallback.audio) return;
+      if (typeof navigator !== "undefined" && navigator.userActivation && !navigator.userActivation.isActive) return;
+      var a = new Audio();
+      a.preload = "auto";
+      /* v40：手势内不静音播无声音频——带手势的不静音 play 才能解锁元素（静音播
+         不授无声播放权限，等于没解锁）。无声音频本身不出声。 */
+      a.muted = false;
+      a.src = _FB_SILENT_WAV;
+      _fbUnlockedAudio = a;
+      var p = a.play();
+      if (p && p.catch) p.catch(function () {});
+    }
+  } catch (e) {}
+}
+
 function HevcFallbackPlayer(canvas, events) {
   this.canvas = canvas;
   this.events = events || {};
@@ -14075,8 +14105,15 @@ HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
      监听与 v30 一字不差。 */
   var audio = this.audio;
   if (!audio) {
-    audio = new Audio();
-    audio.preload = "auto";
+    /* v40 (QQ模式)：手势内已解锁的元素直接复用（只换 src 不重建）；没有才新建。
+       新建分支与 v30 一字不差。 */
+    if (typeof _fbUnlockedAudio !== "undefined" && _fbUnlockedAudio) {
+      audio = _fbUnlockedAudio;
+      _fbUnlockedAudio = null; /* 元素归播放器所有，此后由播放器复用/销毁 */
+    } else {
+      audio = new Audio();
+      audio.preload = "auto";
+    }
     /* v23：回落音频默认静音起播——静音 play 不受手势策略拦截，WASM 可零点自动播；
        用户第一次点按播放器（任意处）即恢复声音，此后各集都有声起播。
        v32：用户显式静音过（_fbUserMuted）时新元素也静音起播（v24 原意：静音
@@ -15591,6 +15628,8 @@ function autoNextEpisode() {
 function playEpisode(index, opts) {
   var detail = currentDetail;
   if (!detail || !detail.episodes[index]) return;
+  /* v40 (QQ模式)：点集/下一集手势里先解锁回落音频元素（见 unlockFallbackAudioInGesture）。 */
+  unlockFallbackAudioInGesture();
   var token = ++player.loadToken;
   /* v9：初始方向按内容定（同剧换集用上一个视频的真实宽高；新剧星芽竖屏、CMS 横屏），
      不再写死竖屏。全屏请求仍在点按手势里立即发出，不等元数据。 */
@@ -16943,6 +16982,8 @@ function genOpenPage(src, st, card, pageName) {
   });
 }
 function genOpenCard(srcId, card) {
+  /* v40 (QQ模式)：点卡手势里先解锁回落音频元素（同 hgOpenDetail）。 */
+  unlockFallbackAudioInGesture();
   var src = findSource(srcId);
   if (!src || src.kind !== "generic") return;
   var st = genStateFor(src);
@@ -21278,6 +21319,8 @@ function hgLoadCurrentEpisode(token) {
   });
 }
 function hgOpenDetail(card) {
+  /* v40 (QQ模式)：点剧卡手势里先解锁回落音频元素——详情自动播第 1 集时手势已过期。 */
+  unlockFallbackAudioInGesture();
   currentDetail = { title: card.title, cover: card.cover, intro: card.desc, episodes: [], hongguo: true, seriesId: card.ref, freeCount: 0 };
   renderDetail();
   showView("detail");
