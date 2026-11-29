@@ -467,7 +467,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 31;
+var PLUGIN_VERSION = 32;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14046,8 +14046,8 @@ HevcFallbackPlayer.prototype.demuxAudio = function (bytes) {
 
 HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
   var self = this;
-  /* v29：v28 的手势里提前解锁是错方向，已删——音频元素由 loadStream/load
-     在播放器内新建（每集新建，不按 token 复用）。 */
+  /* v29：v28 的手势里提前解锁是错方向，已删。v32：音频元素平时每集新建，
+     自动续播时复用（QQ 音乐模式，见 resetEpisode 的记号）。 */
   this._autoUnmuted = false; /* v24：本集是否已自动取消静音（见 playing 处理器） */
   if (!("MediaSource" in window)) {
     this.audioFailed = true;
@@ -14062,38 +14062,44 @@ HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
   }
   var ms = new MediaSource();
   this.mediaSource = ms;
-  var audio = new Audio();
-  audio.preload = "auto";
-  /* v31：一律静音起播——v23 的 _fbAudioUnmuted 粘性旗（点按后各集以未静音
-     起播）是错的：自动续播到下一集时没有新手势，未静音 play() 被手机手
-     势策略拦（NotAllowedError），音频恒 paused、currentTime 恒 0，画面照
-     播、只丢声音（用户真机：自动播到第 2 集没声；手动选集有新手势所以
-     有声；浏览器复现：blockCount=2）。静音 play 不受手势策略拦截，
-     kickAudio 同步以属性解音（v25，0ms，不调 play()），有声起播与旧行为
-     一致；用户显式静音（_fbUserMuted）时 kickAudio 不解音。
-     _fbAudioUnmuted 旗本身保留（点按恢复/音量键等处仍用），只不再决定
-     新集音频的初始 muted。 */
-  audio.muted = true;
-  this.audio = audio;
+  /* v32：复用音频元素（QQ 音乐模式：单一元素全程复用，解锁跟着元素走）——
+     resetEpisode 在自动续播时把元素停住留下了（this.audio 还在），直接复用
+     它，只换 src，不重建、不重挂元素监听（ended/playing/error 只挂一次，
+     重挂会触发两次）。手动换集在 resetEpisode 里已销毁元素（v30 原样），
+     这里 this.audio 为空，走新建分支，初始 muted 与监听与 v30 一字不差。 */
+  var audio = this.audio;
+  if (!audio) {
+    audio = new Audio();
+    audio.preload = "auto";
+    /* v23：回落音频默认静音起播——静音 play 不受手势策略拦截，WASM 可零点自动播；
+       用户第一次点按播放器（任意处）即恢复声音，此后各集都有声起播。
+       v32：用户显式静音过（_fbUserMuted）时新元素也静音起播（v24 原意：静音
+       选择留到下一集；v30 只看 _fbAudioUnmuted，点按过播放器后再静音、换集
+       就偷偷变有声。未静音时与 v30 一字不差）。 */
+    audio.muted = !player._fbAudioUnmuted || player._fbUserMuted;
+    this.audio = audio;
+    audio.addEventListener("ended", function () { self.handleEnded(); });
+    audio.addEventListener("playing", function () {
+      if (!self.audioFailed && self.events.onAudio) self.events.onAudio("ok");
+      /* v24：回落音频已在播（静音起播），一旦真出声就自动取消静音——元素已在
+         播，改 muted 属性不调 play()，不受手势策略拦截（实测：无点按改 muted
+         后元素继续播、blockCount 不涨）。每集只自动一次；用户用音量键显式静
+         音过（_fbUserMuted）就不自动，静音选择留到下一集。 */
+      if (!self._autoUnmuted && self.audio && self.audio.muted && !player._fbUserMuted) {
+        self._autoUnmuted = true;
+        self.audio.muted = false;
+        player.muted = false;
+      }
+    });
+    audio.addEventListener("error", function () {
+      self.audioFailed = true;
+      if (self.events.onAudio) self.events.onAudio("failed", "音频元素出错");
+    });
+  }
+  /* v32：复用的元素保持它在 ep1 的 muted 状态（已解音、未静音）；新建的
+     元素按 v23 取初始 muted。player.muted 跟着元素走。 */
   player.muted = audio.muted;
   audio.src = URL.createObjectURL(ms);
-  audio.addEventListener("ended", function () { self.handleEnded(); });
-  audio.addEventListener("playing", function () {
-    if (!self.audioFailed && self.events.onAudio) self.events.onAudio("ok");
-    /* v24：回落音频已在播（静音起播），一旦真出声就自动取消静音——元素已在
-       播，改 muted 属性不调 play()，不受手势策略拦截（实测：无点按改 muted
-       后元素继续播、blockCount 不涨）。每集只自动一次；用户用音量键显式静
-       音过（_fbUserMuted）就不自动，静音选择留到下一集。 */
-    if (!self._autoUnmuted && self.audio && self.audio.muted && !player._fbUserMuted) {
-      self._autoUnmuted = true;
-      self.audio.muted = false;
-      player.muted = false;
-    }
-  });
-  audio.addEventListener("error", function () {
-    self.audioFailed = true;
-    if (self.events.onAudio) self.events.onAudio("failed", "音频元素出错");
-  });
   ms.addEventListener("sourceopen", function () {
     try { self.audioSb = ms.addSourceBuffer(mime); }
     catch (e) {
@@ -14144,7 +14150,7 @@ HevcFallbackPlayer.prototype.appendNextAudioSegment = function () {
 HevcFallbackPlayer.prototype.kickAudio = function () {
   if (!this.audio || this.audioFailed) return;
   var self = this;
-  var a = this.audio; /* v31：catch 里用它，防拒到时已切集、误动新集元素 */
+  var a = this.audio; /* v32：catch 里用它，防拒到时已切集、误动新集元素 */
   var p = a.play();
   /* v25：play() 一发起就自动取消静音，不等 "playing" 事件——
      手机 WebView 上 "playing" 要等首段音频数据到了才触发，数据慢时
@@ -14162,11 +14168,12 @@ HevcFallbackPlayer.prototype.kickAudio = function () {
     p.catch(function (e) {
       var name = e instanceof Error ? e.name : "";
       if (name === "NotAllowedError") {
-        /* v31 兜底：未静音 play() 被手势策略拦（如 fb.play() 在音频已解音
-           又暂停时重调 play()）——静音重播一次再以属性解音（v25 路，
-           不调 play()，不受手势策略拦），不静默丢声；用户显式静音
-           （_fbUserMuted）时不重播不解音；重播再失败才走 onNeedGesture。 */
-        if (a === self.audio && !a.muted && !player._fbUserMuted) {
+        /* v32 兜底：只在 play() 真被手势策略拒了才跑，成功路一字不动，
+           手动路的 play() 有手势、不会拒到这里。静音重播一次再以属性解
+           音（v25 路，不调 play() 解音，不受手势策略拦）：复用的元素若
+           手机不认“解锁跟着元素走”，就靠这一手把声捞回来。用户显式静
+           音（_fbUserMuted）时不重播不解音；重播再失败才走 onNeedGesture。 */
+        if (a === self.audio && !player._fbUserMuted) {
           a.muted = true;
           var p2 = a.play();
           self._autoUnmuted = true;
@@ -14251,12 +14258,18 @@ HevcFallbackPlayer.prototype.resetEpisode = function () {
   this.frameQueue = []; this.firstFrameShown = false;
   this.clockBase = 0; this.clockStart = performance.now();
   this.suppressedWarned = false;
+  /* v32：自动续播复用音频元素（QQ 音乐模式）——只对自动续播那一集
+     （loadToken 与 autoNextEpisode 记的 _autoAdvanceToken 一致）停住旧
+     元素但不销毁：pause、清 src、load（与 QQ 音乐 loadCurrent 同款），
+     元素本身留着给 prepareAudioEarly 复用，第一次点按的解锁跟着元素走，
+     自动续播不用新手势也有声。手动换集（记号对不上）照 v30 销毁重建。 */
+  var reuseAudio = (player._autoAdvanceToken === player.loadToken);
   if (this.audio) {
     try { this.audio.pause(); } catch (e) {}
     try { if (this.audio.src.indexOf("blob:") === 0) URL.revokeObjectURL(this.audio.src); } catch (e) {}
     this.audio.removeAttribute("src");
     this.audio.load();
-    this.audio = null;
+    if (!reuseAudio) this.audio = null;
   }
   this.mediaSource = null; this.audioSb = null;
   this.audioQueue = []; this.audioQueueIdx = 0;
@@ -15513,7 +15526,15 @@ function loadCurrentEpisode() {
 function autoNextEpisode() {
   var d = player.detail;
   if (!d || !d.episodes || d.episodes.length === 0) return;
-  if (player.index < d.episodes.length - 1) { playEpisode(player.index + 1); return; }
+  if (player.index < d.episodes.length - 1) {
+    playEpisode(player.index + 1);
+    /* v32：把这次取流记成自动续播（按 loadToken 认）。回落播放器的
+       resetEpisode/prepareAudioEarly 只对这一集复用 ep1 的音频元素
+       （QQ 音乐模式：单一元素全程复用，解锁跟着元素走）；之后任何一次
+       手动换集都会把 loadToken +1，记号随即失效，手动路保持 v30 原样。 */
+    player._autoAdvanceToken = player.loadToken;
+    return;
+  }
   showToast("已经是最后一集");
 }
 
