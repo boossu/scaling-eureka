@@ -26,6 +26,8 @@ img{display:block}
 .rule-row{display:flex;flex-wrap:wrap;gap:10px}
 .rule-card{flex:1;min-width:160px;display:flex;align-items:center;gap:12px;padding:12px;border-radius:16px;border:1px solid var(--accent);background:var(--surface);box-shadow:0 2px 8px rgba(0,0,0,.25);text-align:left}
 .rule-badge{flex:none;width:44px;height:44px;display:flex;align-items:center;justify-content:center;border-radius:12px;font-size:20px;font-weight:700;color:#fff;background:var(--fill-xy);box-shadow:inset 0 0 0 1px rgba(255,255,255,.08)}
+.rule-del{flex:none;align-self:center;padding:8px 12px;border-radius:9999px;font-size:13px;color:#fca5a5;background:var(--surface);box-shadow:inset 0 0 0 1px var(--accent)}
+.rule-del.armed{background:var(--accent-dim);color:#fff;font-weight:600}
 .rule-meta{min-width:0;flex:1}
 .rule-title{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px;font-weight:600;color:#fff}
 .rule-author{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;color:var(--dim)}
@@ -334,7 +336,7 @@ img{display:block}
           <span class="rule-author"></span>
           <span class="rule-file"></span>
         </span>
-      </button></div>
+      </button><button type="button" class="rule-del" id="btnDelGenRule">删除此规则</button></div>
       <div class="chips hidden" id="genChips" role="group" aria-label="分类"></div>
       <form class="search-row hidden" id="genSearchForm">
         <input class="search-in" id="genSearchInput" placeholder="输入剧名" aria-label="搜索">
@@ -471,7 +473,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 41;
+var PLUGIN_VERSION = 42;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -16551,14 +16553,80 @@ var ruleStore = (function () {
       return lsAll();
     });
   }
-  return { init: init, save: save, list: list, mode: function () { return mode; } };
+  function idbRemove(id) {
+    return openDb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx, req;
+        try { tx = db.transaction(STORE_NAME, "readwrite"); req = tx.objectStore(STORE_NAME).delete(id); }
+        catch (e) { reject(e); return; }
+        req.onsuccess = function () { resolve(true); };
+        req.onerror = function () { reject(req.error || new Error("删除失败")); };
+        tx.onerror = function () { reject(tx.error || new Error("删除失败")); };
+      });
+    });
+  }
+  function lsRemove(id) {
+    var ids = lsIds();
+    var i = ids.indexOf(id);
+    if (i >= 0) { ids.splice(i, 1); try { localStorage.setItem(LS_INDEX, JSON.stringify(ids)); } catch (e) {} }
+    try { localStorage.removeItem(LS_PREFIX + id); } catch (e) {}
+    return true;
+  }
+  function remove(id) {
+    return init().then(function () {
+      if (mode === "idb") return idbRemove(id).catch(function () { mode = "ls"; return lsRemove(id); });
+      return lsRemove(id);
+    });
+  }
+  /* v42：旧单槽迁移——旧版去重键是 raw.url，而绝大多数海阔规则的 url 都是
+     占位符 "hiker://empty##fypage"，两条不同规则算出同一个 id，后导的
+     put() 把先导的覆盖掉。升级后按新身份（ruleIdentityKey）重算 id；
+     id 变了的搬到新 id 下、删掉旧 id，连同该源的 preRule 持久项
+     （localStorage 键 genItems:<旧id>）一起搬。撞到同一新身份的旧记录
+     只留导入时间更新的那条。迁移失败不致命——原记录不动，照常用。 */
+  function moveGenItems(oldId, newId) {
+    try {
+      if (typeof window.localStorage === "undefined") return;
+      var ok = "genItems:" + oldId, nk = "genItems:" + newId;
+      if (!localStorage.getItem(nk)) {
+        var v = localStorage.getItem(ok);
+        if (v != null) { localStorage.setItem(nk, v); localStorage.removeItem(ok); }
+      }
+    } catch (e) {}
+  }
+  function migrate(defs) {
+    var winners = {}, losers = [];
+    (defs || []).forEach(function (def) {
+      if (!def || def.kind !== "generic") return;
+      var raw = (def.raw && typeof def.raw === "object") ? def.raw : def;
+      var nid = "gen_" + hashKey(ruleIdentityKey(raw, { title: def.title || "", author: def.author || "" }));
+      var prev = winners[nid];
+      if (prev && (def.importedAt || 0) > (prev.importedAt || 0)) { losers.push(prev); winners[nid] = def; }
+      else if (prev) { losers.push(def); }
+      else winners[nid] = def;
+    });
+    var out = [], jobs = [];
+    Object.keys(winners).forEach(function (nid) {
+      var def = winners[nid];
+      if (def.id === nid) { out.push(def); return; }
+      var moved = { id: nid, kind: "generic",
+        dedupKey: ruleIdentityKey((def.raw && typeof def.raw === "object") ? def.raw : def, { title: def.title || "", author: def.author || "" }),
+        title: def.title, author: def.author, site: def.site, fileName: def.fileName, badge: def.badge,
+        importedAt: def.importedAt || Date.now(), raw: def.raw };
+      out.push(moved);
+      jobs.push(save(moved).then(function () { return remove(def.id); }).then(function () { moveGenItems(def.id, nid); }).catch(function () {}));
+    });
+    losers.forEach(function (def) { jobs.push(remove(def.id).catch(function () {})); });
+    return Promise.all(jobs).then(function () { return out; });
+  }
+  return { init: init, save: save, list: list, remove: remove, migrate: migrate, mode: function () { return mode; } };
 })();
 
 /* ---------------- v15 P0：规则形状校验 + 导入 ----------------
    本期只做形状校验与存储，不执行规则（P1 才把导入的规则喂给沙箱）。
    形状：顶层 JSON 对象 + 非空 title + 至少一个取数口（find_rule /
    class_url / search_url）。非法内容报清晰错误，不静默失败。
-   去重：同一条规则（bookSourceUrl / url / title）再导一次是替换，
+   去重：同一条规则（真实 bookSourceUrl，或 title + 作者）再导一次是替换，
    不重复加卡。 */
 function validateVideoRule(raw, fileName) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("这不是视频规则：顶层必须是 JSON 对象");
@@ -16576,10 +16644,20 @@ function validateVideoRule(raw, fileName) {
   return { title: title, author: author, site: site, fileName: fileName || "导入的规则.json" };
 }
 function hashKey(s) { var h = 0; for (var i = 0; i < s.length; i++) { h = ((h << 5) - h + s.charCodeAt(i)) | 0; } return "g" + (h >>> 0).toString(36); }
+/* v42：规则身份（去重键）。旧版用 raw.bookSourceUrl || raw.url || title，
+   而绝大多数海阔规则的 url 都是占位符 "hiker://empty##fypage"——两条
+   不同规则算出同一个 id，IndexedDB put() 直接覆盖，先导的就被后导的
+   挤没（用户 2026-11-29 18:19 报）。新身份：有真实 bookSourceUrl
+   （非 hiker:// 占位）用它——与旧版同一键，已存的这类记录 id 不变；
+   否则用 title + 作者——不同规则必然不同键，同规则再导一次仍是替换。 */
+function ruleIdentityKey(raw, meta) {
+  var u = (typeof raw.bookSourceUrl === "string" && raw.bookSourceUrl.trim()) || "";
+  if (u && u.indexOf("hiker://") !== 0) return u;
+  return "title:" + meta.title + "\nauthor:" + (meta.author || "");
+}
 function importVideoRuleFromRaw(raw, fileName) {
   var meta = validateVideoRule(raw, fileName);
-  var key = ((typeof raw.bookSourceUrl === "string" && raw.bookSourceUrl.trim())
-    || (typeof raw.url === "string" && raw.url.trim()) || meta.title).trim();
+  var key = ruleIdentityKey(raw, meta);
   var def = { id: "gen_" + hashKey(key), kind: "generic", dedupKey: key,
     title: meta.title, author: meta.author, site: meta.site, fileName: meta.fileName,
     badge: meta.title.charAt(0), importedAt: Date.now(), raw: raw };
@@ -16612,6 +16690,37 @@ function renderSrcTabs() {
   }
 }
 
+/* v42：删一条导入的规则（两步确认，不用原生 confirm，WebView/浏览器都稳）。
+   只删这一条：存储记录、源注册、源内状态、该源 preRule 持久项一起清，
+   其他规则与内置源不动；删完回到星芽。 */
+var delGenArmed = null;
+function deleteGenericRule(srcId) {
+  var src = findSource(srcId);
+  if (!src || src.kind !== "generic") return;
+  var btn = $("btnDelGenRule");
+  if (delGenArmed !== srcId) {
+    delGenArmed = srcId;
+    if (btn) { btn.textContent = "再点一次确认删除"; btn.classList.add("armed"); }
+    setTimeout(function () {
+      if (delGenArmed === srcId) { delGenArmed = null; if (btn) { btn.textContent = "删除此规则"; btn.classList.remove("armed"); } }
+    }, 5000);
+    return;
+  }
+  delGenArmed = null;
+  if (btn) { btn.textContent = "删除此规则"; btn.classList.remove("armed"); }
+  ruleStore.remove(srcId).then(function () {
+    var i = SOURCES.indexOf(src);
+    if (i >= 0) SOURCES.splice(i, 1);
+    delete genStates[srcId];
+    if (genCur === srcId) genCur = null;
+    try { if (typeof window.localStorage !== "undefined") localStorage.removeItem("genItems:" + srcId); } catch (e) {}
+    renderSrcTabs();
+    cmsShowView("xy");
+    showToast("已删除“" + src.title + "”，其他规则不受影响");
+  }).catch(function (e) {
+    showToast("删除失败：" + (e && e.message || String(e)));
+  });
+}
 /* ---------------- v15 P1：通用引擎（Hiker JS 沙箱运行时 v1） ----------------
    导入的规则在这里真正跑起来。引擎只做 js:（三份内置规则全是 js:，无 $ 选择器）。
    - 取数：列表/搜索/详情各跑一次规则 js；引擎先取一次当前 URL（getResCode 用），
@@ -16826,6 +16935,7 @@ function genIsEpisodeItem(o) {
   var m = genMarkerOf(url);
   if (m && String(m.base || "").trim() !== "") return true;
   if (genIsDirectUrl(url)) return true;
+  if (url.split("#")[0] === "hiker://empty") return false; /* v42：指向占位空地址的文本行（如详情里的简介行）播不了，不算集。 */
   var ct = o.col_type || "";
   if (ct === "text_2" || ct === "text_4" || ct === "text_1" || ct === "movie_1_vertical_pic" || ct === "") return true;
   return false;
@@ -16836,12 +16946,19 @@ function genInvokeCapSrc(cap) {
   try { args = (cap && cap.args) || []; } catch (e) { args = []; }
   return "return (" + (cap && cap.src ? cap.src : "function(){}") + ").apply(null, " + JSON.stringify(args) + ");";
 }
+/* v42：规则上下文——MY_RULE（规则自己的 title/author/version，供规则里
+   MY_RULE.title 这类写法）与 pages（供 Worker 里 request("hiker://page/X") 解析子页）。 */
+function genRuleCtx(st) {
+  var raw = (st && st.src && st.src.def && st.src.def.raw) || {};
+  return { MY_RULE: { title: raw.title || "", author: raw.author || "", version: raw.version || "" }, pages: raw.pages || null };
+}
 /* v36 P3：跑 preRule（每源每页加载一次）。preRule 不调 setResult、不返回列表，
    只要副作用（hosturl/imgUrl/version 进 vars；deviceCode/cookie/b/uid 进 items）。
    失败如实抛错，不藏；成功后 st.preRuleDone 置位，后续取数直接用。 */
 function genRunPreRule(st, code) {
+  var rc = genRuleCtx(st);
   return HikerSandbox.run(code, st.vars, 30000, {
-    MY_URL: "", MY_PAGE: 1, KEY: "", resCode: "",
+    MY_URL: "", MY_PAGE: 1, KEY: "", resCode: "", MY_RULE: rc.MY_RULE, MY_KEY: "", pages: rc.pages,
     items: st.items || {}, params: {}
   }).then(function () {
     var lv = HikerSandbox.lastVars();
@@ -16875,12 +16992,14 @@ function genRunJs(st, code, ctx) {
   var url = ctx.url || "";
   var resCode = "";
   var fetchErr = null;
+  var rc = genRuleCtx(st);
   var preP = url
     ? sandboxFetchText(url, { timeoutMs: 25000 }).then(function (t) { resCode = t; }).catch(function (e) { fetchErr = e; })
     : Promise.resolve();
   return preP.then(function () {
     return HikerSandbox.run(code, st.vars, 30000, {
       MY_URL: url, MY_PAGE: ctx.page || 1, KEY: ctx.key || "", resCode: resCode,
+      MY_RULE: rc.MY_RULE, MY_KEY: ctx.key || "", pages: rc.pages,
       items: st.items || {}, params: ctx.params || {}
     });
   }).then(function (value) {
@@ -17053,6 +17172,8 @@ function genOpenCard(srcId, card) {
     showToast("该卡地址是 lazyRule() 取址，P2 只在集数上支持");
     return;
   }
+  var pgm = (card.ref || "").match(/^hiker:\/\/page\/([A-Za-z0-9_\-]+)/); /* v42：卡地址本身就是 hiker://page/<页>（如影视工厂的详情卡）——直接走 pages 子页。 */
+  if (pgm) { genOpenPage(src, st, card, pgm[1]); return; }
   var req = genRequireOf(card.ref || ""); /* v36 P3：@rule=js:$.require("NAME") 走 pages 子页（如 erji 详情）。 */
   if (req) { genOpenPage(src, st, card, req); return; }
   var js = genJsOf(raw, "detail_find_rule", "该规则没有详情取数（detail_find_rule），看不了集数");
@@ -17092,9 +17213,11 @@ function genExtractMediaUrl(s) {
    这种同步写法靠它。预取失败不致命，照常跑 fn，失败时优先报取数失败。 */
 function genRunLazy(st, cap, baseUrl) {
   var fetchErr = null;
+  var rc = genRuleCtx(st);
   if (!baseUrl) { /* v36 P3：基地址为空（如首页/分类切换钮的 [LAZY:n]）——不预取，直接跑。 */
     return HikerSandbox.run(genInvokeCapSrc(cap), st.vars, 30000, {
       MY_URL: "", MY_PAGE: 1, KEY: "", input: "", resCode: "", syncFetch: {},
+      MY_RULE: rc.MY_RULE, MY_KEY: "", pages: rc.pages,
       items: st.items || {}, params: {}
     }).then(function (value) {
       var lv0 = HikerSandbox.lastVars();
@@ -17119,6 +17242,7 @@ function genRunLazy(st, cap, baseUrl) {
     if (pre.text) syncFetch[baseUrl] = pre.text;
     return HikerSandbox.run(genInvokeCapSrc(cap), st.vars, 30000, {
       MY_URL: baseUrl, MY_PAGE: 1, KEY: "", input: baseUrl, resCode: pre.text, syncFetch: syncFetch,
+      MY_RULE: rc.MY_RULE, MY_KEY: "", pages: rc.pages,
       items: st.items || {}, params: genParamsOf(baseUrl)
     }).then(function (value) {
       var lv = HikerSandbox.lastVars();
@@ -17304,6 +17428,8 @@ function renderGenList(st, src) {
   if (sn) { sn.textContent = st.searchNote || ""; sn.classList.toggle("hidden", !st.searchNote); }
 }
 function bindGenStatic() {
+  var dg = $("btnDelGenRule");
+  if (dg) dg.addEventListener("click", function () { if (genCur) deleteGenericRule(genCur); });
   var sf = $("genSearchForm");
   if (sf) sf.addEventListener("submit", function (e) { e.preventDefault(); if (genCur) genLoadSearch(genCur, $("genSearchInput").value); });
   var gr = $("btnGenRetry");
@@ -17810,6 +17936,22 @@ var HikerSandbox = (function () {
     "var __captured = {};",
     "var __capSeq = 0; /* v20 P2：单调递增、不随 run 重置——捕获 id 跨 run 唯一，引擎按 kind:id 存，列表 run 与子页 run 的描述符不再互相覆盖。 */",
     "var __syncFetch = {}; /* v20 P2：lazyRule 执行时预取文本的同步返回表（见 run 里 __syncFetch 赋值与 fetchText）。 */",
+    "var __pages = null; /* v42：规则的 pages（供 request(\"hiker://page/X\") 解析子页）。 */",
+    "function __pageOf(name) { /* v42：按 name/path 找一页，返回去 js: 前缀的代码。 */",
+    "  var pages = __pages;",
+    "  if (typeof pages === \"string\") { try { pages = JSON.parse(pages); } catch (e) { throw new Error(\"规则的 pages 解析失败\"); } }",
+    "  if (!Array.isArray(pages)) throw new Error(\"规则没有 pages\");",
+    "  for (var i = 0; i < pages.length; i++) {",
+    "    var p = pages[i];",
+    "    if (p && (p.name === name || p.path === name)) {",
+    "      var s = p.rule;",
+    "      if (typeof s !== \"string\" || !s.trim()) throw new Error(\"页面 \" + name + \" 没有 rule\");",
+    "      if (s.slice(0, 3) !== \"js:\") throw new Error(\"页面 \" + name + \" 不是 js: 规则\");",
+    "      return s.slice(3);",
+    "    }",
+    "  }",
+    "  throw new Error(\"规则里没有名为 \" + name + \" 的页面\");",
+    "}",
     "var __items = {}; /* v36 P3：getItem/setItem 的持久存储（按源隔离，主线程经 ctx.items 传入、经 result.items 收回、存 localStorage）。 */",
     "var __params = {}; /* v36 P3：getParam/MY_PARAMS 的页参数（如 ?vid=，主线程经 ctx.params 传入）。 */",
     "var __refresh = false; /* v36 P3：refreshPage() 置位，主线程读回后重载列表。 */",
@@ -17865,6 +18007,10 @@ var HikerSandbox = (function () {
     "}",
     "function fetchText(url, opts) { /* v36 P3：同步取数（Hiker 的 request() 是同步的）。先查 __syncFetch 预取表，再同步 XHR；返回 thenable 字符串。 */",
     "  var u = String(url);",
+    "  if (u.indexOf(\"hiker://page/\") === 0) { /* v42：子页请求——把 pages 里那页的 js 源码包成 {rule} 返回（规则里 eval(JSON.parse(request(\"hiker://page/X\")).rule) 的写法靠它）。 */",
+    "    var pgName = u.slice(\"hiker://page/\".length).split(/[?#]/)[0];",
+    "    return __syncThenable(JSON.stringify({ rule: __pageOf(pgName) }));",
+    "  }",
     "  if (u in __syncFetch) return __syncThenable(__syncFetch[u]);",
     "  var p = __parseSuffix(u);",
     "  var o = opts || {};",
@@ -17945,11 +18091,12 @@ var HikerSandbox = (function () {
     "  __refresh = false;",
     "  __resCode = (m.ctx && typeof m.ctx.resCode === \"string\") ? m.ctx.resCode : \"\";",
     "  __syncFetch = (m.ctx && m.ctx.syncFetch) || {};",
+    "  __pages = (m.ctx && m.ctx.pages) || null; /* v42 */",
     "  __captured = {};",
     "  var __ctx = m.ctx || {};",
     "  try {",
-    "    var fn = new Function(\"fetchText\", \"request\", \"post\", \"fetch\", \"getVar\", \"putVar\", \"setVar\", \"setResult\", \"getResCode\", \"MY_URL\", \"MY_PAGE\", \"KEY\", \"$\", \"input\", \"getItem\", \"setItem\", \"getMyVar\", \"putMyVar\", \"getParam\", \"MY_PARAMS\", \"storage0\", \"refreshPage\", m.code);",
-    "    var r = fn(fetchText, request, post, fetch, getVar, putVar, setVar, setResult, getResCode, __ctx.MY_URL || \"\", __ctx.MY_PAGE || 1, __ctx.KEY || \"\", $, __ctx.input || \"\", getItem, setItem, getMyVar, putMyVar, getParam, __params, storage0, refreshPage); /* v20 P2：input = lazyRule 的取址对象地址（Hiker 语义）。v36 P3：getItem/setItem/getMyVar/putMyVar/getParam/MY_PARAMS/storage0/refreshPage。 */",
+    "    var fn = new Function(\"fetchText\", \"request\", \"post\", \"fetch\", \"getVar\", \"putVar\", \"setVar\", \"setResult\", \"getResCode\", \"MY_URL\", \"MY_PAGE\", \"KEY\", \"$\", \"input\", \"getItem\", \"setItem\", \"getMyVar\", \"putMyVar\", \"getParam\", \"MY_PARAMS\", \"storage0\", \"refreshPage\", \"MY_RULE\", \"MY_KEY\", m.code);",
+    "    var r = fn(fetchText, request, post, fetch, getVar, putVar, setVar, setResult, getResCode, __ctx.MY_URL || \"\", __ctx.MY_PAGE || 1, __ctx.KEY || \"\", $, __ctx.input || \"\", getItem, setItem, getMyVar, putMyVar, getParam, __params, storage0, refreshPage, __ctx.MY_RULE || {}, __ctx.KEY || \"\"); /* v20 P2：input = lazyRule 的取址对象地址（Hiker 语义）。v36 P3：getItem/setItem/getMyVar/putMyVar/getParam/MY_PARAMS/storage0/refreshPage。v42：MY_RULE/MY_KEY。 */",
     "    if (r && typeof r.then === \"function\") {",
     "      r.then(function (v) {",
     "        if (__done[m.id]) return;",
@@ -21484,6 +21631,8 @@ function boot() {
   /* v15 P0：hub / 导入 / 沙箱。导入存储异步加载，内置四源不受影响。 */
   bindHubStatic();
   ruleStore.init().then(function () { return ruleStore.list(); }).then(function (defs) {
+    return ruleStore.migrate(defs); /* v42：旧单槽记录搬到新身份 id 下（不丢已存规则） */
+  }).then(function (defs) {
     defs.forEach(function (def) {
       if (!def || def.kind !== "generic" || findSource(def.id)) return;
       SOURCES.push({ id: def.id, kind: "generic", title: def.title, author: def.author, site: def.site,
