@@ -58,7 +58,7 @@ img{display:block}
 .cover-ph{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;background:var(--surface2);color:var(--dim);text-align:center;padding:4px}
 .cover-ph-t{font-size:24px;font-weight:700;color:var(--faint)}
 .cover-ph-s{font-size:10px;line-height:1.3}
-/* v37：筛选 chips 行（无图分类项），横排可换行，占满整行。 */
+/* v38: filter chips row for imageless category items, wraps, full row. */
 .gen-filter-chips{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:8px;padding:2px 0}
 .v-meta{display:block;padding:8px}
 .v-title{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px;font-weight:700;color:#fff}
@@ -471,7 +471,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 37;
+var PLUGIN_VERSION = 38;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -16568,6 +16568,22 @@ function genStateFor(src) {
 function genNeedsPreRule(raw) {
   return typeof raw.preRule === "string" && raw.preRule.trim() !== "";
 }
+/* v38: strip HTML -- rule data often carries <b>/<font>/<strong> markup
+   (selected state / colours); shown raw it leaks literal tags. Used for
+   category names and filter-chip labels only (display text); data untouched. */
+function genStripHtml(s) {
+  var t = String(s == null ? "" : s);
+  if (!t) return "";
+  t = t.replace(/<[^>]*>/g, "");
+  t = t.replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, "\"")
+    .replace(/&#39;|&apos;/gi, "'").replace(/&nbsp;/gi, " ")
+    .replace(/&#(\d+);/g, function (m, n) { try { return String.fromCharCode(parseInt(n, 10)); } catch (e) { return ""; } })
+    .replace(/&amp;/gi, "&");
+  /* v38: rules wrap selected items in decorative quotes (e.g. ''剧集) --
+     strip leftover leading/trailing quotes after tag removal, keep the name. */
+  t = t.replace(/^[''"‘’“”«»]+/, "").replace(/[''"‘’“”«»]+$/, "");
+  return t.replace(/\s+/g, " ").trim();
+}
 function genCats(raw) {
   var c = xyCatsFromRule(raw || {});
   return c.map(function (o) {
@@ -16605,48 +16621,28 @@ function genJsOf(raw, field, missingMsg) {
   if (/^(var|let|const|function|if|for|while|do|switch|try|return|throw|new)\b|^\/\/|\/\*|^[{(;]/.test(t)) return { code: t };
   return { err: "规则用了 $ 选择器，引擎未实现（P5）" };
 }
-/* v37：去 HTML——规则数据常带 <b>/<font>/<strong> 等标记（选中态/颜色），
-   直接显示会露出裸标签。归一化时剥掉标签、解码实体，只留纯文本。 */
-function genStripHtml(s) {
-  var t = String(s == null ? "" : s);
-  if (!t) return "";
-  t = t.replace(/<[^>]*>/g, "");
-  t = t.replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, "\"")
-    .replace(/&#39;|&apos;/gi, "'").replace(/&nbsp;/gi, " ")
-    .replace(/&#(\d+);/g, function (m, n) { try { return String.fromCharCode(parseInt(n, 10)); } catch (e) { return ""; } })
-    .replace(/&amp;/gi, "&");
-  /* v37：规则用装饰性引号裹选中项（如 ‘‘’’剧集），去标签后残留——一并剥掉首尾引号，只留名字。 */
-  t = t.replace(/^[''"‘’“”«»]+/, "").replace(/[''"‘’“”«»]+$/, "");
-  return t.replace(/\s+/g, " ").trim();
-}
-/* v37：标题是否带“选中/强调”标记（规则用 <b>/<strong> 标当前项，如当前分类）。
-   剥标签前判断，供筛选 chips 的 .on 高亮用。 */
-function genTitleSelected(s) {
-  return /<(b|strong)\b/i.test(String(s == null ? "" : s));
-}
 function genNormCard(o) {
   if (!o || typeof o !== "object") return null;
-  var rawTitle = typeof o.title === "string" ? o.title : "";
-  var title = genStripHtml(rawTitle);
+  var title = typeof o.title === "string" ? o.title : "";
   var url = typeof o.url === "string" ? o.url : "";
   if (!title && !url) return null;
   var cover = "";
   if (typeof o.img === "string" && o.img) cover = o.img;
   else if (typeof o.pic_url === "string" && o.pic_url) cover = o.pic_url;
   var desc = "";
-  if (typeof o.desc === "string" && o.desc) desc = genStripHtml(o.desc);
-  else if (typeof o.content === "string" && o.content) desc = genStripHtml(o.content);
-  return { title: title, cover: cover, desc: desc, ref: url, _sel: genTitleSelected(rawTitle) };
+  if (typeof o.desc === "string" && o.desc) desc = o.desc;
+  else if (typeof o.content === "string" && o.content) desc = o.content;
+  return { title: title, cover: cover, desc: desc, ref: url };
 }
 function genNormEp(o, i) {
   if (!o || typeof o !== "object") return null;
   var url = typeof o.url === "string" ? o.url : "";
   if (!url) return null;
-  var title = (typeof o.title === "string" && o.title) ? genStripHtml(o.title) : ("第" + (i + 1) + "集");
+  var title = (typeof o.title === "string" && o.title) ? o.title : ("第" + (i + 1) + "集");
   var m = title.match(/(\d+)/);
   var num = m ? parseInt(m[1], 10) : (i + 1);
   var tip = title;
-  if (typeof o.desc === "string" && o.desc) tip += "\n" + genStripHtml(o.desc);
+  if (typeof o.desc === "string" && o.desc) tip += "\n" + o.desc;
   return { num: num, name: title, url: url,
     seconds: typeof o.seconds === "number" ? o.seconds : 0,
     pic: typeof o.pic_url === "string" ? o.pic_url : "",
@@ -17128,10 +17124,14 @@ function genLoadCurrentEpisode(token) {
 }
 function renderGenCardsInto(list, st, src) {
   list.innerHTML = "";
-  /* v37：无图又无简介的项是筛选/标签项（如分类筛选项），不是海报——
-     渲染成 chips 行置于内容上方，永不出现大空“无图”盒。点 chips 仍走
-     genOpenCard（与原来同一条路，筛选项照常过滤列表）。有图或有简介
-     的才是内容卡，照常走海报卡。 */
+  /* v38: items with no cover AND no desc are filter/tag items (category
+     filters), not posters -- render as a chips row above the content, so no
+     big empty "无图" box ever appears. Chip labels are stripped at RENDER
+     TIME ONLY (genStripHtml); the card object is untouched, so detail and
+     playback see the same data as v36. Selected state (<b>/<strong>) is
+     likewise detected at render time from the raw title. Tapping a chip
+     still goes through genOpenCard (same path as before). Items with a cover
+     or a desc are content cards, rendered as before. */
   var chips = [], posters = [];
   for (var i = 0; i < st.cards.length; i++) {
     var c = st.cards[i];
@@ -17141,7 +17141,8 @@ function renderGenCardsInto(list, st, src) {
   if (chips.length > 0) {
     var row = el("div", "gen-filter-chips");
     chips.forEach(function (card) {
-      var b = el("button", "chip" + (card._sel ? " on" : ""), card.title);
+      var sel = /<(b|strong)\b/i.test(card.title || "");
+      var b = el("button", "chip" + (sel ? " on" : ""), genStripHtml(card.title));
       b.type = "button";
       b.addEventListener("click", function () { genOpenCard(src.id, card); });
       row.appendChild(b);
