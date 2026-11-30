@@ -135,7 +135,7 @@ input[type=text]:focus{border-color:var(--accent)}
 <div id="toast" class="hidden" role="status"></div>
 
 <script>
-var PLUGIN_VERSION = 2;
+var PLUGIN_VERSION = 3;
 </script>
 <script>
 /* ============ 直播插件 v2：GDTV 取流链（复用荔枝 SPA 自身的 WASM 签名器） ============
@@ -281,11 +281,21 @@ function ensureSigner() {
   if (_signerPromise) return _signerPromise;
   _signerPromise = (async function () {
     var urls = [SPA_MANIFEST_URL, SPA_VENDOR_URL, SPA_APP_URL];
+    var realWjp = null;
     for (var i = 0; i < urls.length; i++) {
       var res = await fetch(urls[i]);
       if (!res.ok) throw new Error("签名代码拉取失败 HTTP " + res.status);
       var txt = await res.text();
       try { (0, eval)(txt); } catch (e) { /* 入口代码可能在非本站抛错，模块已注册即可，继续 */ }
+      if (i === 0 && typeof window.webpackJsonp === "function") {
+        /* v2 教训：app.js 的入口一执行，荔枝 SPA 就接管本页（页面变荔枝首页）。
+           拦截 webpackJsonp：只注册模块，不执行入口；只放行自己的 9999 捕获模块。 */
+        realWjp = window.webpackJsonp;
+        window.webpackJsonp = function (chunkIds, modules, entryIds) {
+          var isCapture = modules && Object.prototype.hasOwnProperty.call(modules, 9999);
+          return realWjp(chunkIds, modules, isCapture ? entryIds : []);
+        };
+      }
     }
     window.webpackJsonp([9999], { 9999: function (module, exports, __webpack_require__) { window.__wpr = __webpack_require__; } }, [9999]);
     await new Promise(function (r) { setTimeout(r, 500); });
