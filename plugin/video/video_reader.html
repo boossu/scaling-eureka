@@ -504,7 +504,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 58;
+var PLUGIN_VERSION = 59;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -17864,6 +17864,7 @@ function genPlayLive(src, st, card, live, retry) {
   var play = genLiveHlsTwin(raw) || raw;
   var title = live.name || (card && card.title) || "直播";
   currentDetail = { title: title, cover: live.pic || (card && card.cover) || "", intro: "", episodes: [{ num: 1, url: play, seconds: 0 }], generic: true, genSrc: src.id, genRef: (card && card.ref) || "", live: true, liveRetry: retry || null, liveRetried: false };
+  lastAutoPlayDetail = currentDetail; /* v59：直播/lazy 直链直接进播放器（不走 renderDetail→maybeAutoPlayFirst），也要记已自动播；否则第一次点“返回详情”时 renderDetail 末尾的 maybeAutoPlayFirst 会重播一轮（回详情→播放器重开→自动全屏），整套得走两遍才留在详情页。 */
   playEpisode(0);
 }
 /* v48：直播 HLS 清单失败时重取一次新地址（签名地址可能已失效）。
