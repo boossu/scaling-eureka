@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>最小复现 · 醉色取数</title>
+<style>
+  body { font-family: sans-serif; background: #111; color: #eee; margin: 0; padding: 16px; }
+  h1 { font-size: 18px; }
+  pre { background: #222; padding: 12px; border-radius: 8px; white-space: pre-wrap; word-break: break-all; font-size: 13px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<h1>最小复现 · 醉色取数（浏览器，web 安全开着）</h1>
+<pre id="out">跑取数中…</pre>
+<script>
+(function () {
+  var out = document.getElementById('out');
+  var results = [];
+  function classify(t) {
+    if (t.indexOf('走进X时代') >= 0) return 'gate';       // 门页
+    if (t.indexOf('ff-vodlist') >= 0) return 'list';       // 真列表
+    if (/zuise\.co|jise\d+\.com|sezuise/.test(t)) return 'publish'; // 发布页（域名链接）
+    return 'other';
+  }
+  async function one(label, url, opts) {
+    var r = { label: label, url: url, credentials: (opts && opts.credentials) || 'default' };
+    try {
+      var resp = await fetch(url, opts || {});
+      var t = await resp.text();
+      r.status = resp.status;
+      r.bytes = t.length;
+      r.kind = classify(t);
+      r.snippet = t.slice(0, 120);
+    } catch (e) {
+      r.error = String((e && e.message) || e);
+    }
+    results.push(r);
+    console.log('[minimal] ' + JSON.stringify(r));
+    render();
+    return r;
+  }
+  function render() {
+    out.textContent = results.map(function (r) {
+      var s = r.label + ' ' + r.url + ' [' + r.credentials + ']';
+      if (r.error) return s + '\n  ERROR: ' + r.error;
+      return s + '\n  status=' + r.status + ' bytes=' + r.bytes + ' kind=' + r.kind;
+    }).join('\n\n');
+  }
+  async function run() {
+    await one('1', 'https://zuise.co/');
+    await one('2', 'https://zuise.co/list-read-id-19-p-1');
+    await one('3', 'https://helpfindgoodsite.com/');
+    await one('4', 'https://zuise.co/', { credentials: 'include' });
+    await one('5', 'https://zuise.co/list-read-id-19-p-1', { credentials: 'include' });
+    await one('6', 'https://helpfindgoodsite.com/', { credentials: 'include' });
+    window.__minimalResults = results;
+    window.__minimalDone = true;
+    console.log('[minimal] DONE ' + JSON.stringify(results));
+  }
+  run();
+})();
+</script>
+</body>
+</html>
