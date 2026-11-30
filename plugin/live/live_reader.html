@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>直播</title>
+<style>
+:root{
+  --bg:#0b0d0f; --surface:#15181b; --surface2:#1e2225; --surface3:#272c30;
+  --text:#e5e7eb; --muted:#9ca3af; --border:#2a2f33;
+  --accent:#dc2626; --accent-dim:#33101a; --live:#22c55e; --warn:#f59e0b; --bad:#ef4444;
+}
+*{box-sizing:border-box}
+html,body{width:100%;background:var(--bg);color:var(--text);margin:0;padding:0;
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  -webkit-tap-highlight-color:transparent}
+.hidden{display:none!important}
+#app{max-width:720px;margin:0 auto;padding:14px 14px 40px}
+header{display:flex;align-items:baseline;gap:10px;padding:6px 2px 12px}
+header h1{font-size:22px;margin:0;font-weight:700}
+header .live-badge{background:var(--live);color:#052e12;font-size:12px;font-weight:700;border-radius:6px;padding:2px 7px}
+header .ver{color:var(--muted);font-size:12px;margin-left:auto}
+section.card{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:14px;margin-bottom:14px}
+section.card h2{font-size:15px;margin:0 0 10px}
+label{display:block;font-size:13px;color:var(--muted);margin:10px 0 4px}
+input[type=text]{width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:10px;color:var(--text);
+  font-size:15px;padding:10px 12px;outline:none}
+input[type=text]:focus{border-color:var(--accent)}
+.btn{display:inline-block;border:0;border-radius:12px;padding:10px 18px;font-size:15px;font-weight:600;cursor:pointer;
+  background:var(--accent);color:#fff}
+.btn.ghost{background:var(--surface2);color:var(--text);border:1px solid var(--border)}
+.btn:disabled{opacity:.45}
+#impErr{color:#fca5a5;font-size:13px;min-height:18px;margin-top:8px}
+.hint{color:var(--muted);font-size:12px;line-height:1.6;margin:6px 0 0}
+/* 频道卡片 */
+#chanGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px}
+.chan-card{position:relative;display:flex;flex-direction:column;gap:6px;padding:14px 12px;border-radius:16px;
+  border:1px solid var(--border);background:var(--surface2);cursor:pointer;text-align:left;color:var(--text)}
+.chan-card:active{background:var(--surface3)}
+.chan-name{font-size:16px;font-weight:700}
+.chan-sub{font-size:12px;color:var(--muted);word-break:break-all}
+.chan-live{align-self:flex-start;background:var(--live);color:#052e12;font-size:11px;font-weight:700;border-radius:6px;padding:2px 7px}
+.chan-del{position:absolute;top:8px;right:8px;width:26px;height:26px;border-radius:50%;border:1px solid var(--border);
+  background:var(--surface);color:#fca5a5;font-size:15px;line-height:1;cursor:pointer}
+.empty{color:var(--muted);font-size:13px;padding:8px 2px}
+/* 取流状态 */
+.step{display:flex;gap:10px;align-items:flex-start;padding:8px 2px;border-bottom:1px solid var(--border);font-size:14px}
+.step:last-child{border-bottom:0}
+.step .no{flex:none;width:20px;height:20px;border-radius:50%;background:var(--surface3);color:var(--muted);
+  font-size:12px;display:flex;align-items:center;justify-content:center;margin-top:1px}
+.step .body{flex:1;min-width:0}
+.step .t{font-weight:600}
+.step .d{color:var(--muted);font-size:12px;word-break:break-all;line-height:1.5;margin-top:2px}
+.step.ok .no{background:var(--live);color:#052e12}
+.step.ok .t{color:var(--live)}
+.step.fail .no{background:var(--bad);color:#fff}
+.step.fail .t{color:#fca5a5}
+.step.run .no{background:var(--warn);color:#451a03}
+.note{color:var(--muted);font-size:12px;line-height:1.7;background:var(--surface2);border-radius:10px;padding:10px 12px;margin-top:10px}
+#logList{list-style:none;margin:10px 0 0;padding:0;max-height:220px;overflow-y:auto;font-size:12px;color:var(--muted)}
+#logList li{padding:3px 0;border-bottom:1px solid var(--border);word-break:break-all;line-height:1.5}
+#logList li b{color:var(--text);font-weight:600}
+/* 播放器 */
+#playerView{position:fixed;inset:0;z-index:60;background:#000;display:flex;flex-direction:column}
+#playerView.hidden{display:none!important}
+.p-head{display:flex;align-items:center;gap:10px;padding:12px 14px;background:var(--bg)}
+.p-head .back-btn{background:none;border:0;color:var(--text);font-size:15px;cursor:pointer;padding:6px 4px}
+.p-head .p-title{flex:1;font-size:16px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.p-head .p-title .live-badge{background:var(--live);color:#052e12;font-size:11px;font-weight:700;border-radius:6px;padding:2px 6px;margin-left:6px}
+.p-head .fs-btn{background:var(--surface2);border:1px solid var(--border);color:var(--text);border-radius:10px;padding:8px 12px;font-size:13px;cursor:pointer}
+#playerStage{flex:1;position:relative;background:#000;min-height:0}
+#liveVideo{width:100%;height:100%;object-fit:contain;background:#000}
+#pStatus{padding:10px 14px;font-size:13px;color:var(--muted);line-height:1.6;background:var(--bg)}
+#pStatus .err{color:#fca5a5}
+.p-actions{display:flex;gap:10px;padding:0 14px 16px;background:var(--bg)}
+#toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%);background:var(--surface3);color:var(--text);
+  padding:10px 16px;border-radius:9999px;font-size:14px;z-index:80;max-width:90%;text-align:center;box-shadow:0 4px 16px rgba(0,0,0,.5)}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>直播</h1><span class="live-badge">LIVE</span>
+    <span class="ver">v<span id="verNum">1</span></span>
+  </header>
+
+  <section class="card">
+    <h2>导入频道</h2>
+    <label for="impName">频道名称</label>
+    <input type="text" id="impName" value="广东卫视" autocomplete="off">
+    <label for="impUrl">播放链接（m.gdtv.cn 或 www.gdtv.cn 的 tvChannelDetail 地址）</label>
+    <input type="text" id="impUrl" value="https://m.gdtv.cn/tvChannelDetail/43" autocomplete="off" inputmode="url">
+    <div style="margin-top:12px"><button type="button" class="btn" id="impBtn">导入</button></div>
+    <div id="impErr"></div>
+    <p class="hint">频道 id 从链接尾部数字取（广东卫视 = 43）。点卡片时每次重新取流，不缓存播放地址。</p>
+  </section>
+
+  <section class="card">
+    <h2>我的频道</h2>
+    <div id="chanGrid"></div>
+    <div id="chanEmpty" class="empty hidden">还没有频道，上面点“导入”即可添加。</div>
+  </section>
+
+  <section class="card">
+    <h2>取流状态</h2>
+    <div id="steps">
+      <div class="step" id="step1"><span class="no">1</span><div class="body"><div class="t">getParam</div><div class="d">未开始</div></div></div>
+      <div class="step" id="step2"><span class="no">2</span><div class="body"><div class="t">WSS 取 wsnode</div><div class="d">未开始</div></div></div>
+      <div class="step" id="step3"><span class="no">3</span><div class="body"><div class="t">tvChannel 签名请求</div><div class="d">未开始</div></div></div>
+      <div class="step" id="step4"><span class="no">4</span><div class="body"><div class="t">playUrl 解析</div><div class="d">未开始</div></div></div>
+      <div class="step" id="step5"><span class="no">5</span><div class="body"><div class="t">播放器</div><div class="d">未开始</div></div></div>
+    </div>
+    <div class="note">说明：浏览器页内 fetch 发不出跨域 Referer——Referer / Origin / User-Agent 是浏览器禁用的请求头，由浏览器自己定，JS 写了也会被丢掉；x-itouchtv-* 签名头可以发。壳子里有原生桥（NativeFetch）时会先走桥发完整请求头。tvChannel 在沙箱网络下实测多次 401（可能密钥已轮换或出口 IP 被拦），手机本地网络为准。</div>
+    <ol id="logList"></ol>
+  </section>
+</div>
+
+<!-- 播放器 -->
+<section id="playerView" class="hidden">
+  <div class="p-head">
+    <button type="button" class="back-btn" id="btnBackPlayer">‹ 返回</button>
+    <span class="p-title"><span id="playerTitle"></span><span class="live-badge">LIVE</span></span>
+    <button type="button" class="fs-btn" id="btnFs">全屏</button>
+  </div>
+  <div id="playerStage">
+    <video id="liveVideo" playsinline preload="metadata" controls></video>
+  </div>
+  <div id="pStatus">未播放</div>
+  <div class="p-actions">
+    <button type="button" class="btn ghost" id="btnRefetch">重新取流</button>
+    <button type="button" class="btn ghost" id="btnMute">取消静音</button>
+  </div>
+</section>
+
+<div id="toast" class="hidden" role="status"></div>
+
+<script>
+var PLUGIN_VERSION = 1;
+</script>
+<script>
+/* ============ 直播插件 v1：GDTV 取流链（gdtv.php 原文链路） ============
+   getParam → WSS getwsparam → HMAC-SHA256 签名 → tvChannel/<id> → playUrl.hd
+   签名密钥与 ca-key 是这条取流链的固定参数（照 gdtv.php 原样），不是源名分支。
+   频道 id、播放地址全从导入链接与接口返回里取，不写死。 */
+var HLS_CDN_URL = "https://cdn.jsdelivr.net/npm/hls.js@1.7.4/dist/hls.min.js";
+var GDTV_HMAC_KEY = "dfkcY1c3sfuw0Cii9DWjOUO3iQy2hqlDxyvDXd1oVMxwYAJSgeB6phO8eW1dfuwX";
+var GDTV_CA_KEY = "89541443007807288657755311869534";
+var GDTV_UA = "Mozilla/5.0 (Windows NT 10.0; WOW64"; /* 原文如此（截断的） */
+var GDTV_REFERER = "https://www.gdtv.cn/";
+var GDTV_ORIGIN = "https://www.gdtv.cn";
+var STORE_KEY = "liveChannels";
+var URL_RE = /^(?:https?:\/\/)?(?:m|www)\.gdtv\.cn\/tvChannelDetail\/(\d+)(?:[/?#]|$)/i;
+
+function $(id) { return document.getElementById(id); }
+function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+var toastTimer = null;
+function showToast(msg) {
+  var t = $("toast"); t.textContent = msg; t.classList.remove("hidden");
+  clearTimeout(toastTimer); toastTimer = setTimeout(function () { t.classList.add("hidden"); }, 3000);
+}
+function logLine(label, text) {
+  var ol = $("logList"); if (!ol) return;
+  var li = document.createElement("li");
+  var tm = new Date(); var hh = ("0" + tm.getHours()).slice(-2), mm = ("0" + tm.getMinutes()).slice(-2), ss = ("0" + tm.getSeconds()).slice(-2);
+  li.innerHTML = "<b>" + hh + ":" + mm + ":" + ss + " " + esc(label) + "</b> " + esc(text || "");
+  ol.insertBefore(li, ol.firstChild);
+  while (ol.children.length > 60) ol.removeChild(ol.lastChild);
+}
+
+/* ---------------- 频道存储（localStorage，键 liveChannels） ---------------- */
+function loadChannels() {
+  try {
+    var raw = window.localStorage ? window.localStorage.getItem(STORE_KEY) : null;
+    var arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch (e) { return []; }
+}
+function saveChannels(list) {
+  try { if (window.localStorage) window.localStorage.setItem(STORE_KEY, JSON.stringify(list)); } catch (e) {}
+}
+function renderCards() {
+  var list = loadChannels();
+  var grid = $("chanGrid");
+  grid.innerHTML = "";
+  $("chanEmpty").classList.toggle("hidden", list.length > 0);
+  list.forEach(function (ch) {
+    var card = document.createElement("button");
+    card.type = "button";
+    card.className = "chan-card";
+    card.setAttribute("data-id", String(ch.id));
+    card.innerHTML = '<span class="chan-live">LIVE</span>' +
+      '<span class="chan-name">' + esc(ch.name) + '</span>' +
+      '<span class="chan-sub">' + esc("tvChannelDetail/" + ch.id) + '</span>' +
+      '<span class="chan-del" title="删除" aria-label="删除">×</span>';
+    card.addEventListener("click", function (ev) {
+      if (ev.target && ev.target.classList && ev.target.classList.contains("chan-del")) return;
+      playChannel(ch);
+    });
+    var del = card.querySelector(".chan-del");
+    del.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      var next = loadChannels().filter(function (c) { return String(c.id) !== String(ch.id); });
+      saveChannels(next);
+      renderCards();
+      logLine("删除频道", ch.name + "（" + ch.id + "）");
+    });
+    grid.appendChild(card);
+  });
+}
+function importChannel() {
+  var name = ($("impName").value || "").trim();
+  var url = ($("impUrl").value || "").trim();
+  var err = $("impErr");
+  err.textContent = "";
+  if (!name) { err.textContent = "请填写频道名称。"; return false; }
+  var m = url.match(URL_RE);
+  if (!m) { err.textContent = "链接不对：须是 m.gdtv.cn 或 www.gdtv.cn 的 /tvChannelDetail/<数字> 地址。"; logLine("导入失败", "链接不是 tvChannelDetail 地址：" + url.slice(0, 80)); return false; }
+  var id = parseInt(m[1], 10);
+  var list = loadChannels();
+  var found = null;
+  list.forEach(function (c) { if (String(c.id) === String(id)) found = c; });
+  if (found) { found.name = name; found.url = url; }
+  else list.push({ id: id, name: name, url: url, addedAt: Date.now() });
+  saveChannels(list);
+  renderCards();
+  logLine("导入频道", name + "（id=" + id + "）");
+  showToast("已导入 " + name);
+  return true;
+}
+
+/* ---------------- 取流状态区 ---------------- */
+function setStep(n, state, detail) {
+  var el = $("step" + n); if (!el) return;
+  el.classList.remove("ok", "fail", "run");
+  if (state === true) el.classList.add("ok");
+  else if (state === false) el.classList.add("fail");
+  else if (state === "run") el.classList.add("run");
+  var d = el.querySelector(".d");
+  if (d) d.textContent = detail || "";
+  var no = el.querySelector(".no");
+  if (no) no.textContent = state === true ? "✓" : (state === false ? "✗" : (state === "run" ? "…" : String(n)));
+}
+function resetSteps() {
+  for (var i = 1; i <= 5; i++) setStep(i, null, i === 1 ? "进行中…" : "未开始");
+}
+
+/* ---------------- 取数：先走壳子原生桥（能发完整请求头），没有桥回落页内 fetch ---------------- */
+function liveFetchText(url, opts) {
+  opts = opts || {};
+  var headers = opts.headers || {};
+  var method = opts.method || "GET";
+  if (window.NativeFetch && typeof window.NativeFetch.fetch === "function") {
+    try {
+      var body = window.NativeFetch.fetch(url, JSON.stringify({ method: method, headers: headers, body: opts.body || "" }));
+      if (body !== "" && body != null) {
+        var info = "";
+        try { info = window.NativeFetch.lastFetchInfo() || ""; } catch (e) {}
+        var st = parseInt((String(info).split("|")[0] || "0"), 10) || 0;
+        return Promise.resolve({ ok: st >= 200 && st < 300, status: st, text: String(body), via: "bridge" });
+      }
+    } catch (e) { /* 回落页内 fetch */ }
+  }
+  var init = { method: method, headers: headers };
+  if (opts.body) init.body = opts.body;
+  return fetch(url, init).then(function (r) {
+    return r.text().then(function (t) { return { ok: r.ok, status: r.status, text: t, via: "fetch" }; });
+  }).catch(function (e) {
+    return { ok: false, status: 0, text: "", via: "fetch", error: String((e && e.message) || e) };
+  });
+}
+
+/* ---------------- HMAC-SHA256：WebCrypto 为主，缺失时走纯 JS 兜底 ---------------- */
+function utf8Bytes(s) {
+  var bytes = [];
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i);
+    if (c < 0x80) bytes.push(c);
+    else if (c < 0x800) { bytes.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f)); }
+    else if (c >= 0xd800 && c < 0xdc00) {
+      var c2 = s.charCodeAt(++i);
+      var cp = 0x10000 + (((c & 0x3ff) << 10) | (c2 & 0x3ff));
+      bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+  }
+  return bytes;
+}
+function sha256Bytes(input) {
+  var K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];
+  function rr(v, a) { return (v >>> a) | (v << (32 - a)); }
+  var bytes = input.slice();
+  var bitLen = bytes.length * 8;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  bytes.push(0, 0, 0, 0, (bitLen >>> 24) & 0xff, (bitLen >>> 16) & 0xff, (bitLen >>> 8) & 0xff, bitLen & 0xff);
+  var h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a, h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  var w = new Array(64);
+  for (var b = 0; b < bytes.length; b += 64) {
+    for (var t = 0; t < 16; t++) w[t] = ((bytes[b + t * 4] << 24) | (bytes[b + t * 4 + 1] << 16) | (bytes[b + t * 4 + 2] << 8) | bytes[b + t * 4 + 3]) | 0;
+    for (var t2 = 16; t2 < 64; t2++) {
+      var s0 = rr(w[t2 - 15], 7) ^ rr(w[t2 - 15], 18) ^ (w[t2 - 15] >>> 3);
+      var s1 = rr(w[t2 - 2], 17) ^ rr(w[t2 - 2], 19) ^ (w[t2 - 2] >>> 10);
+      w[t2] = (w[t2 - 16] + s0 + w[t2 - 7] + s1) | 0;
+    }
+    var a = h0, bb = h1, cc = h2, d = h3, e = h4, f = h5, g = h6, hh = h7;
+    for (var t3 = 0; t3 < 64; t3++) {
+      var S1 = rr(e, 6) ^ rr(e, 11) ^ rr(e, 25);
+      var ch = (e & f) ^ (~e & g);
+      var tmp1 = (hh + S1 + ch + K[t3] + w[t3]) | 0;
+      var S0 = rr(a, 2) ^ rr(a, 13) ^ rr(a, 22);
+      var mj = (a & bb) ^ (a & cc) ^ (bb & cc);
+      var tmp2 = (S0 + mj) | 0;
+      hh = g; g = f; f = e; e = (d + tmp1) | 0; d = cc; cc = bb; bb = a; a = (tmp1 + tmp2) | 0;
+    }
+    h0 = (h0 + a) | 0; h1 = (h1 + bb) | 0; h2 = (h2 + cc) | 0; h3 = (h3 + d) | 0; h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + hh) | 0;
+  }
+  var out = [];
+  [h0, h1, h2, h3, h4, h5, h6, h7].forEach(function (v) { out.push((v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff); });
+  return out;
+}
+function bytesToB64(bytes) {
+  var bin = "";
+  for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+function hmacSha256B64Sync(msg, key) {
+  var kb = utf8Bytes(key);
+  if (kb.length > 64) kb = sha256Bytes(kb);
+  while (kb.length < 64) kb.push(0);
+  var ipad = [], opad = [];
+  for (var i = 0; i < 64; i++) { ipad.push(kb[i] ^ 0x36); opad.push(kb[i] ^ 0x5c); }
+  var inner = sha256Bytes(ipad.concat(utf8Bytes(msg)));
+  return bytesToB64(sha256Bytes(opad.concat(inner)));
+}
+function hmacSha256B64(msg, key) {
+  if (window.crypto && crypto.subtle && crypto.subtle.importKey) {
+    var enc = new TextEncoder();
+    return crypto.subtle.importKey("raw", enc.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
+      .then(function (ck) { return crypto.subtle.sign("HMAC", ck, enc.encode(msg)); })
+      .then(function (sig) { return bytesToB64(new Uint8Array(sig)); })
+      .catch(function () { return hmacSha256B64Sync(msg, key); });
+  }
+  return Promise.resolve(hmacSha256B64Sync(msg, key));
+}
+function b64Utf8(s) { return btoa(unescape(encodeURIComponent(s))); }
+
+/* ---------------- WSS 取 wsnode ---------------- */
+function getWsNode(node) {
+  return new Promise(function (resolve) {
+    var done = false, ws = null;
+    function finish(v) { if (!done) { done = true; resolve(v); } }
+    var timer = setTimeout(function () { try { if (ws) ws.close(); } catch (e) {} finish(null); }, 12000);
+    try { ws = new WebSocket("wss://tcdn-ws.itouchtv.cn:3800/connect"); }
+    catch (e) { clearTimeout(timer); finish(null); return; }
+    ws.onopen = function () {
+      try { ws.send(JSON.stringify({ route: "getwsparam", message: node })); }
+      catch (e) { clearTimeout(timer); finish(null); }
+    };
+    ws.onmessage = function (ev) {
+      clearTimeout(timer);
+      try { ws.close(); } catch (e) {}
+      try { var j = JSON.parse(String(ev.data)); finish(j.wsnode || null); } catch (e) { finish(null); }
+    };
+    ws.onerror = function () { clearTimeout(timer); finish(null); };
+    ws.onclose = function () { clearTimeout(timer); finish(null); };
+  });
+}
+
+/* ---------------- 取流链 ---------------- */
+var busy = false;
+var curChannel = null;
+var curM3u8 = "";
+async function fetchStream(ch) {
+  resetSteps();
+  /* 1 getParam：无需特殊头 */
+  setStep(1, "run", "请求中…");
+  var r1 = await liveFetchText("https://tcdn-api.itouchtv.cn/getParam");
+  if (!r1.ok) {
+    setStep(1, false, "HTTP " + r1.status + "（" + r1.via + "）" + (r1.error ? " " + r1.error : ""));
+    logLine("getParam 失败", "HTTP " + r1.status + " via " + r1.via);
+    return null;
+  }
+  var node = null;
+  try { node = JSON.parse(r1.text).node; } catch (e) {}
+  if (!node) { setStep(1, false, "返回里没有 node"); logLine("getParam 失败", "返回无 node：" + r1.text.slice(0, 120)); return null; }
+  setStep(1, true, "node " + String(node).slice(0, 20) + "…（" + r1.via + "）");
+  logLine("getParam", "node 拿到，via " + r1.via);
+
+  /* 2 WSS 取 wsnode */
+  setStep(2, "run", "连接 wss://tcdn-ws.itouchtv.cn:3800/connect …");
+  var wsnode = await getWsNode(node);
+  if (!wsnode) { setStep(2, false, "WSS 无响应/超时（12 秒）"); logLine("WSS 失败", "没拿到 wsnode"); return null; }
+  setStep(2, true, "wsnode " + String(wsnode).slice(0, 20) + "…");
+  logLine("WSS", "wsnode 拿到");
+
+  /* 3 tvChannel 签名请求 */
+  setStep(3, "run", "签名请求中…");
+  var ts = String(Math.floor(Date.now() / 1000));
+  var nodeParam = b64Utf8(wsnode); /* 原样拼进 URL，不 encodeURIComponent（照 gdtv.php） */
+  var url = "https://gdtv-api.gdtv.cn/api/tv/v2/tvChannel/" + ch.id + "?tvChannelPk=" + ch.id + "&node=" + nodeParam;
+  var sig = await hmacSha256B64("GET\n" + url + "\n" + ts + "\n", GDTV_HMAC_KEY);
+  var headers = {
+    "referer": GDTV_REFERER,
+    "origin": GDTV_ORIGIN,
+    "user-agent": GDTV_UA,
+    "x-itouchtv-ca-key": GDTV_CA_KEY,
+    "x-itouchtv-ca-timestamp": ts,
+    "x-itouchtv-client": "WEB_PC",
+    "x-itouchtv-device-id": "WEB_0",
+    "x-itouchtv-ca-signature": sig
+  };
+  /* 照 gdtv.php 原文：先 OPTIONS 再 GET */
+  await liveFetchText(url, { method: "OPTIONS", headers: { "referer": GDTV_REFERER } });
+  var r3 = await liveFetchText(url, { headers: headers });
+  var bodyHead = (r3.text || "").slice(0, 160);
+  if (!r3.ok) {
+    setStep(3, false, "HTTP " + r3.status + "（" + r3.via + "）" + (bodyHead ? " " + bodyHead : ""));
+    logLine("tvChannel 失败", "HTTP " + r3.status + " via " + r3.via + " " + bodyHead);
+    return null;
+  }
+  setStep(3, true, "HTTP " + r3.status + "（" + r3.via + "）");
+  logLine("tvChannel", "HTTP " + r3.status + " via " + r3.via);
+
+  /* 4 playUrl 是 JSON 字符串，取 .hd */
+  var hd = null;
+  try { var pj = JSON.parse(r3.text); hd = pj && pj.playUrl ? (JSON.parse(pj.playUrl).hd || null) : null; } catch (e) {}
+  if (!hd) {
+    setStep(4, false, "playUrl 缺失或无 hd 字段：" + bodyHead);
+    logLine("playUrl 失败", "无 hd：" + bodyHead);
+    return null;
+  }
+  setStep(4, true, hd.split("?")[0]);
+  logLine("playUrl", "hd 拿到：" + hd.split("?")[0]);
+  return hd;
+}
+
+/* ---------------- 播放器 ---------------- */
+var hlsInst = null;
+var hlsLoading = null;
+var curToken = 0;
+function canPlayHlsNative() {
+  try {
+    var v = document.createElement("video");
+    var r = v.canPlayType("application/vnd.apple.mpegurl");
+    return r === "probably" || r === "maybe";
+  } catch (e) { return false; }
+}
+function ensureHls() {
+  if (typeof window.Hls === "function") return Promise.resolve(window.Hls);
+  if (hlsLoading) return hlsLoading;
+  hlsLoading = new Promise(function (resolve, reject) {
+    var s = document.createElement("script");
+    s.src = HLS_CDN_URL;
+    s.onload = function () { if (typeof window.Hls === "function") resolve(window.Hls); else reject(new Error("hls.js 加载失败")); };
+    s.onerror = function () { reject(new Error("hls.js 加载失败")); };
+    document.head.appendChild(s);
+  });
+  return hlsLoading;
+}
+/* hls.js 自定义 loader：清单/分片走 fetch，尝试带 Referer https://www.gdtv.cn/。
+   实测结论（referrer_option_probe）：file:// 页的 fetch referrer 选项发不出跨域
+   Referer，线上的值是 null 或页面自身地址——这里尽力尝试，成败如实记在状态区，
+   不假装一定发得出。 */
+function RefererLoader() {}
+RefererLoader.prototype.load = function (context, config, callbacks) {
+  var self = this;
+  var ctrl = new AbortController();
+  self._ctrl = ctrl;
+  var stats = { trequest: performance.now(), retry: 0 };
+  fetch(context.url, { referrer: GDTV_REFERER, referrerPolicy: "unsafe-url", signal: ctrl.signal })
+    .then(function (r) {
+      stats.tfirst = performance.now();
+      if (!r.ok) { callbacks.onError({ code: r.status, text: "HTTP " + r.status }, context, null); return null; }
+      var rt = context.responseType || "text";
+      return (rt === "arraybuffer" ? r.arrayBuffer() : r.text()).then(function (data) {
+        stats.tload = performance.now();
+        stats.loaded = stats.total = (typeof data === "string" ? data.length : data.byteLength);
+        callbacks.onSuccess({ url: context.url, data: data }, stats, context, null);
+      });
+    })
+    .catch(function (e) {
+      if (ctrl.signal.aborted) return;
+      callbacks.onError({ code: 0, text: String((e && e.message) || e) }, context, null);
+    });
+};
+RefererLoader.prototype.abort = function () { try { if (this._ctrl) this._ctrl.abort(); } catch (e) {} };
+RefererLoader.prototype.destroy = function () { this.abort(); };
+function destroyHls() {
+  if (hlsInst) { try { hlsInst.destroy(); } catch (e) {} hlsInst = null; }
+}
+function setPlayerStatus(html) { $("pStatus").innerHTML = html; }
+function openPlayer(ch) {
+  $("playerTitle").textContent = ch.name;
+  $("playerView").classList.remove("hidden");
+  $("app").classList.add("hidden");
+}
+function closePlayer() {
+  var v = $("liveVideo");
+  try { v.pause(); } catch (e) {}
+  try { v.removeAttribute("src"); v.load(); } catch (e) {}
+  destroyHls();
+  setStep(5, null, "已关闭");
+  $("playerView").classList.add("hidden");
+  $("app").classList.remove("hidden");
+  if (document.fullscreenElement) { try { document.exitFullscreen(); } catch (e) {} }
+}
+function playM3u8(m3u8, ch, token) {
+  setStep(5, "run", "起播中…");
+  var v = $("liveVideo");
+  v.muted = true; /* 异步取流后已不在点击手势内，先静音起播，点画面/按钮取消静音 */
+  $("btnMute").textContent = "取消静音";
+  if (canPlayHlsNative()) {
+    setPlayerStatus("原生 HLS 播放中（浏览器直接播 m3u8）。");
+    logLine("播放器", "原生 HLS");
+    destroyHls();
+    v.src = m3u8;
+    v.play().then(function () {
+      if (token !== curToken) return;
+      setStep(5, true, "原生 HLS 正在播放");
+      setPlayerStatus("正在播放：" + esc(ch.name) + "（原生 HLS）。点画面可暂停/继续。");
+    }).catch(function (e) {
+      if (token !== curToken) return;
+      setStep(5, false, "原生起播失败：" + ((e && e.message) || e) + "，切 hls.js");
+      playWithHlsJs(m3u8, ch, token);
+    });
+    v.onerror = function () {
+      if (token !== curToken) return;
+      if (v.error) {
+        setStep(5, false, "原生播不了（code " + v.error.code + "），切 hls.js");
+        playWithHlsJs(m3u8, ch, token);
+      }
+    };
+    return;
+  }
+  playWithHlsJs(m3u8, ch, token);
+}
+function playWithHlsJs(m3u8, ch, token) {
+  setPlayerStatus("加载 hls.js …");
+  ensureHls().then(function (HlsCtor) {
+    if (token !== curToken) return;
+    if (!HlsCtor.isSupported()) {
+      setStep(5, false, "当前浏览器既不支持原生 HLS，也加载不了 hls.js，播不了。");
+      setPlayerStatus('<span class="err">播不了：当前浏览器既不支持原生 HLS，也加载不了 hls.js。</span>');
+      return;
+    }
+    destroyHls();
+    var hls = new HlsCtor({ loader: RefererLoader });
+    hlsInst = hls;
+    hls.on(HlsCtor.Events.ERROR, function (_ev, data) {
+      if (token !== curToken) return;
+      if (!data || !data.fatal) return;
+      var det = data.details || data.type || "error";
+      var code = (data.response && data.response.code) || 0;
+      setStep(5, false, "HLS 失败（" + det + (code ? "，HTTP " + code : "") + "），可点“重新取流”（token 只有约 1–2 分钟寿命）。");
+      setPlayerStatus('<span class="err">HLS 播失败（' + esc(det) + (code ? "，HTTP " + code : "") + '）。token 只有约 1–2 分钟寿命，可点“重新取流”。</span>');
+      logLine("播放器失败", det + (code ? " HTTP " + code : ""));
+    });
+    hls.on(HlsCtor.Events.MANIFEST_PARSED, function () {
+      if (token !== curToken) return;
+      setStep(5, true, "hls.js 正在播放（清单已解析）");
+      setPlayerStatus("正在播放：" + esc(ch.name) + "（hls.js）。点画面可暂停/继续。");
+      logLine("播放器", "hls.js MANIFEST_PARSED");
+    });
+    logLine("播放器", "hls.js 加载清单（尝试带 Referer）");
+    hls.loadSource(m3u8);
+    hls.attachMedia($("liveVideo"));
+    $("liveVideo").play().catch(function () {});
+  }).catch(function () {
+    if (token !== curToken) return;
+    setStep(5, false, "hls.js 加载失败（CDN 不可达），播不了这个 m3u8。");
+    setPlayerStatus('<span class="err">hls.js 加载失败，播不了这个 m3u8。</span>');
+  });
+}
+async function playChannel(ch) {
+  if (busy) { showToast("正在取流，请稍等…"); return; }
+  busy = true;
+  curChannel = ch;
+  curToken++;
+  var token = curToken;
+  curM3u8 = "";
+  openPlayer(ch);
+  setPlayerStatus("正在取流：" + esc(ch.name) + " …");
+  logLine("点卡", ch.name + "（id=" + ch.id + "）开始取流");
+  var m3u8 = await fetchStream(ch);
+  busy = false;
+  if (token !== curToken) return;
+  if (!m3u8) {
+    setPlayerStatus('<span class="err">取流失败，上面状态区有每一步的结果。token 短效，稍后可点“重新取流”。</span>');
+    showToast("取流失败，见状态区");
+    return;
+  }
+  curM3u8 = m3u8;
+  playM3u8(m3u8, ch, token);
+}
+
+/* ---------------- 接线 ---------------- */
+$("impBtn").addEventListener("click", importChannel);
+$("btnBackPlayer").addEventListener("click", closePlayer);
+$("btnRefetch").addEventListener("click", function () {
+  if (curChannel && !busy) playChannel(curChannel);
+});
+$("btnMute").addEventListener("click", function () {
+  var v = $("liveVideo");
+  v.muted = !v.muted;
+  $("btnMute").textContent = v.muted ? "取消静音" : "静音";
+});
+$("liveVideo").addEventListener("click", function () {
+  var v = $("liveVideo");
+  if (v.paused) { v.play().catch(function () {}); }
+  else { v.pause(); }
+});
+$("btnFs").addEventListener("click", function () {
+  var el = $("playerView");
+  if (document.fullscreenElement) { try { document.exitFullscreen(); } catch (e) {} }
+  else if (el.requestFullscreen) { try { el.requestFullscreen(); } catch (e) {} }
+});
+document.addEventListener("fullscreenchange", function () {
+  $("btnFs").textContent = document.fullscreenElement ? "退出全屏" : "全屏";
+});
+document.addEventListener("DOMContentLoaded", function () {
+  $("verNum").textContent = String(PLUGIN_VERSION);
+  renderCards();
+});
+renderCards();
+</script>
+</body>
+</html>
