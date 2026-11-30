@@ -504,7 +504,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 56;
+var PLUGIN_VERSION = 57;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14910,7 +14910,8 @@ function serializeGenBody(body, headers) {
    （正常源上下文仍有用；不透明源文档里它发不出 Referer，见 v53 探针——这就是 v52 在手机上失效的原因）。
    注意：沙箱不透明上下文里第三方 Cookie 亦被拦，credentials:include 在沙箱复现不了手机效果，
    手机实测是唯一裁决。v54：盲双取改成 py 式进门重试（get_html_with_retry）——每次取完检查响应是不是
-   门页（__isGatePage），是门页且未到 3 次就同会话再取一次；Worker 直取路同款循环。 */
+   门页（__isGatePage），是门页且未到 3 次就同会话再取一次；Worker 直取路同款循环。
+   v57：取数口先走原生桥 NativeFetch（doBridge/tryOnce），桥不可用/失败回落页内 doFetch；门页重试循环与 __enteredHosts 语义不变。 */
 var __enteredHosts = {}; /* v53：本会话已进过门的 host（首取已双取立 Cookie，免重复双取）。 */
 function __isGatePage(text) { /* v54：通用进门页判定（py 的 _is_age_gate_page 同款思路）——短页 + 含进门关键词 + 无列表特征。门页是站方入口壳（标题“走进X时代”/“立即进入”按钮），真列表再短也有列表结构；不写源名/域名。 */
   if (typeof text !== "string" || !text) return false;
@@ -14952,6 +14953,45 @@ function sandboxFetchText(url, opts) {
   var doFetch = function () { /* v53：credentials include（发存 Cookie，对齐海阔 CookieJar）。 */
     return fetchText(parsed.url, { method: method, headers: headers, body: bodyText, signal: ctrl ? ctrl.signal : undefined, logSrc: opts.logSrc, referrerPolicy: "unsafe-url", credentials: "include" });
   };
+  /* v57：通用原生取数桥（壳子 ComicViewerActivity 接 HikerBridge 作 NativeFetch：
+     原生 OkHttp + 内存 CookieJar，不发 Referer、不执行 SameSite；首取立 Cookie、
+     后续自动带——与 v53/v54 的进门 Cookie 思路同款，只是会话由原生 jar 管。
+     桥只在主线程可用（Worker 读不到 window.NativeFetch），所以只改这里；
+     Worker 里的 fetchText 不动。body 为 undefined 时不传 body 字段
+     （壳子 optString("body") 取空即默认处理）。桥返回 ""/null、抛错或不
+     存在时回落页内 doFetch；桥的结果同样进 __isGatePage 重试循环。 */
+  var __bridgeOk = function () {
+    try { return typeof window !== "undefined" && window.NativeFetch && typeof window.NativeFetch.fetch === "function"; } catch (e) { return false; }
+  };
+  var __bridgeLog = function (status, server, bytes, empty) {
+    try {
+      if (typeof pushLog !== "function") return;
+      var src = opts.logSrc || "";
+      var label = "请求（原生桥）";
+      try { var gs = src ? findSource(src) : null; if (gs && gs.title) label = gs.title + "·请求（原生桥）"; } catch (e2) {}
+      pushLog({ src: src, label: label, url: parsed.url, ok: !empty,
+        detail: empty ? "原生桥返回空（回落页内取数）" : ("原生桥 HTTP " + (status || "?") + " · " + bytes + " 字符" + (server ? " · " + server : "")),
+        ms: 0 });
+    } catch (e) {}
+  };
+  var doBridge = function () { /* 同步调桥，返回正文串；"" / null / 抛错一律抛错，由调用方回落 doFetch。 */
+    var opt = { method: method, headers: genSanitizeHeaders(headers) };
+    if (bodyText !== undefined) opt.body = bodyText;
+    var t = window.NativeFetch.fetch(parsed.url, JSON.stringify(opt));
+    var info = "";
+    try { if (typeof window.NativeFetch.lastFetchInfo === "function") info = String(window.NativeFetch.lastFetchInfo() || ""); } catch (e) {}
+    var parts = info.split("|");
+    if (typeof t !== "string" || !t) { __bridgeLog(parts[0] || "", parts[1] || "", 0, true); throw new Error("原生桥返回空"); }
+    __bridgeLog(parts[0] || "", parts[1] || "", t.length, false);
+    return t;
+  };
+  var tryOnce = function () { /* v57：先走桥，桥不可用/失败回落页内取数；只试 http(s)，OkHttp 管不了别的 scheme。 */
+    if (__bridgeOk() && /^https?:\/\//i.test(parsed.url)) {
+      try { return Promise.resolve(doBridge()); }
+      catch (e) { /* 回落 doFetch（桥抛错不直接失败）。 */ }
+    }
+    return doFetch();
+  };
   var done = function (t) { if (timer) clearTimeout(timer); return t; };
   var fail = function (e) {
     if (timer) clearTimeout(timer);
@@ -14960,7 +15000,7 @@ function sandboxFetchText(url, opts) {
   };
   var isEntry = (method === "GET" && host && !__enteredHosts[host]); /* v54：本 host 首取才走进门重试（保留 v53 首取语义）。 */
   var gateTry = function (n, last) { /* v54：py 式进门重试（get_html_with_retry 的 max_tries）——取到非门页为止、最多 3 次；同一 credentials include + referrerPolicy unsafe-url，不换会话；重试失败回落到上一次的结果（v53 同款）。 */
-    return doFetch().then(function (t) {
+    return tryOnce().then(function (t) {
       if (isEntry && __isGatePage(t) && n < 3) return gateTry(n + 1, t);
       if (method === "GET" && host) __enteredHosts[host] = true; /* v54：本 host 已走完进门流程（保留 v53 语义）。 */
       return done(t);
