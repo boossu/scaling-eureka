@@ -110,7 +110,7 @@ input[type=text]:focus{border-color:var(--accent)}
       <div class="step" id="step4"><span class="no">4</span><div class="body"><div class="t">playUrl 解析</div><div class="d">未开始</div></div></div>
       <div class="step" id="step5"><span class="no">5</span><div class="body"><div class="t">播放器</div><div class="d">未开始</div></div></div>
     </div>
-    <div class="note">说明：v4 纯 JS 签名（HMAC-SHA256，新密钥，反编译 WASM 挖出来的，对 7 条真实请求逐字节验证通过，插件源实测 tvChannel 200 能拿播放地址）。点卡即签即发，不用登录；有原生桥（NativeFetch）时会先走桥发请求。</div>
+    <div class="note">说明：v5 真实播放地址就是带 token 的 m3u8（tvChannelDetail/43 只是频道页，不是真实地址），状态区现完整显示含 ?t_token=… 的地址。签名是纯 JS（HMAC-SHA256，新密钥，反编译 WASM 挖出来的）。原生 8 秒没出画面会自动切 hls.js。点卡即签即发，不用登录；有原生桥（NativeFetch）时会先走桥发请求。</div>
     <ol id="logList"></ol>
   </section>
 </div>
@@ -135,7 +135,7 @@ input[type=text]:focus{border-color:var(--accent)}
 <div id="toast" class="hidden" role="status"></div>
 
 <script>
-var PLUGIN_VERSION = 4;
+var PLUGIN_VERSION = 5;
 </script>
 <script>
 /* ============ 直播插件 v4：GDTV 取流链（纯 JS HMAC 签名，不依赖 WASM） ============
@@ -440,8 +440,10 @@ async function fetchStream(ch) {
     logLine("playUrl 失败", "无 hd：" + bodyHead);
     return null;
   }
-  setStep(4, true, hd.split("?")[0]);
-  logLine("playUrl", "hd 拿到：" + hd.split("?")[0]);
+  /* 用户纠正：真实播放地址就是带 token 的 m3u8，tvChannelDetail/43 不是真实地址。
+     这里完整显示（含 ?t_token=…），不再截掉 query，方便核对 token 在不在。 */
+  setStep(4, true, hd);
+  logLine("playUrl", "hd 拿到：" + hd);
   return hd;
 }
 
@@ -525,6 +527,20 @@ function playM3u8(m3u8, ch, token) {
     logLine("播放器", "原生 HLS");
     destroyHls();
     v.src = m3u8;
+    var started = false;
+    var onPlaying = function () { started = true; };
+    v.addEventListener("playing", onPlaying);
+    /* 看门狗：play() 可能 resolve 但清单拉不到（403/无 token）而一直黑屏；
+       8 秒内没真正 playing 且 currentTime 仍 0，自动切 hls.js（带 Referer 尝试）。 */
+    setTimeout(function () {
+      v.removeEventListener("playing", onPlaying);
+      if (token !== curToken) return;
+      if (!started && v.currentTime === 0) {
+        setStep(5, false, "原生 8 秒没出画面，切 hls.js");
+        logLine("播放器", "原生 8 秒未 playing，切 hls.js");
+        playWithHlsJs(m3u8, ch, token);
+      }
+    }, 8000);
     v.play().then(function () {
       if (token !== curToken) return;
       setStep(5, true, "原生 HLS 正在播放");
