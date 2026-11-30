@@ -504,7 +504,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 57;
+var PLUGIN_VERSION = 58;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -17334,12 +17334,21 @@ function genEnsurePreRule(src) {
    引擎预取时按 config.host（preRule 的 initConfig 写入）先解析成真实地址再取——否则主线程 fetch 占位地址必然失败（Failed to fetch），
    Worker 只能自己发 XHR（发不出 Referer，站方回门页、列表恒 0 卡）。解析与规则同款字面替换，不做斜杠归一化，保证预取表键与规则实际取的地址逐字相同；
    host 为空时不解析、原样走。 */
+/* v58：占位主机位按 config.host 解析成真实地址（genRunJs/genRunLazy 预取用）。
+   两形态都认：hiker://empty##<path>（规则 url 占位）与 hiker://empty/<path>
+   （genAbsUrl 对相对 href 用未解析的 hiker://empty## 基地址算出的残留形态，
+   否则点卡的 input 还是占位地址、Worker 里 xhr.open 报 Invalid URL）。
+   必须原样拼 host + remainder（不归一化尾斜杠）：规则的 MY_URL 是
+   MY_URL.replace("hiker://empty##", host) 原样拼出来的，预取键 preUrl 只有
+   与它一字不差 Worker 查表才命中；归一化会让 preUrl 与 MY_URL 错开、表查不到
+   又落回 XHR。无 host 时原样返回。 */
 function genResolveHikerHost(st, url) {
   var u = String(url || "");
-  if (u.indexOf("hiker://empty##") !== 0) return u;
   var host = (st && st.config && st.config.host) || "";
   if (!host) return u;
-  return String(host) + u.slice("hiker://empty##".length);
+  if (u.indexOf("hiker://empty##") === 0) return String(host) + u.slice("hiker://empty##".length);
+  if (u.indexOf("hiker://empty/") === 0) return String(host) + u.slice("hiker://empty".length);
+  return u;
 }
 /* 在沙箱里跑一段规则 js。ctx: {url, page, key}。 */
 function genRunJs(st, code, ctx) {
@@ -17410,7 +17419,7 @@ function genLoadCategory(srcId, classKey, page, append) {
     return genRunJs(st, js.code, { url: url, page: page, key: "" });
   }).then(function (value) {
     var cards = [];
-    for (var j = 0; j < value.length; j++) { var vo50 = value[j]; if (vo50 && typeof vo50 === "object" && vo50.col_type === "input") continue; /* v50：规则自带的搜索输入项不渲染成卡——插件自有搜索框（有 search_url + searchFind 时显示）已覆盖它。 */ var c = genNormCard(vo50); if (c) { c.ref = genAbsUrl(c.ref, url); cards.push(c); } }
+    for (var j = 0; j < value.length; j++) { var vo50 = value[j]; if (vo50 && typeof vo50 === "object" && vo50.col_type === "input") continue; /* v50：规则自带的搜索输入项不渲染成卡——插件自有搜索框（有 search_url + searchFind 时显示）已覆盖它。 */ var c = genNormCard(vo50); if (c) { c.ref = genAbsUrl(c.ref, genResolveHikerHost(st, url)); cards.push(c); } /* v58：相对 href 按解析后的真实地址补（基地址仍是 hiker://empty## 占位时会把列表路径嵌进详情地址，点卡 input 成占位串、Worker 里 xhr.open 报 Invalid URL）。 */ }
     /* v43：规则只在第 1 页发筛选 chips，第 2 页起只回列表；重取替换
        （append=false，如规则自带“下一页”/refreshPage）时，新响应里没有筛选
        chips 就把上一次的 chips 留在列表顶部，类别不消失。追加时旧 chips 本来
@@ -17473,7 +17482,7 @@ function genLoadSearch(srcId, query) {
     return genRunJs(st, js.code, { url: url, page: 1, key: q });
   }).then(function (value) {
     var cards = [];
-    for (var j = 0; j < value.length; j++) { var vo50 = value[j]; if (vo50 && typeof vo50 === "object" && vo50.col_type === "input") continue; /* v50：规则自带的搜索输入项不渲染成卡——插件自有搜索框（有 search_url + searchFind 时显示）已覆盖它。 */ var c = genNormCard(vo50); if (c) { c.ref = genAbsUrl(c.ref, url); cards.push(c); } }
+    for (var j = 0; j < value.length; j++) { var vo50 = value[j]; if (vo50 && typeof vo50 === "object" && vo50.col_type === "input") continue; /* v50：规则自带的搜索输入项不渲染成卡——插件自有搜索框（有 search_url + searchFind 时显示）已覆盖它。 */ var c = genNormCard(vo50); if (c) { c.ref = genAbsUrl(c.ref, genResolveHikerHost(st, url)); cards.push(c); } /* v58：相对 href 按解析后的真实地址补（基地址仍是 hiker://empty## 占位时会把列表路径嵌进详情地址，点卡 input 成占位串、Worker 里 xhr.open 报 Invalid URL）。 */ }
     st.cards = cards; st.hasMore = false; st.loading = false; st.error = "";
     st.searchNote = cards.length === 0 ? ("搜「" + q + "」没有结果（站方就是这么匹配的，换个剧名试试）") : "";
     /* v43：过期加载回调不抢渲染（同 genLoadCategory）。 */
@@ -19054,6 +19063,8 @@ var HikerSandbox = (function () {
     "  }",
     "  if (u in __syncFetch) return __syncThenable(__syncFetch[u]);",
     "  var p = __parseSuffix(u);",
+    "  if (p.url.indexOf(\"hiker://empty##\") === 0 && __config.host) { var __h58 = String(__config.host); if (__h58.charAt(__h58.length - 1) === \"/\") __h58 = __h58.slice(0, -1); p.url = __h58 + p.url.slice(\"hiker://empty##\".length); } /* v58：Worker 兜底——占位地址不进 xhr.open（blob Worker 里 xhr.open 对空串/相对地址抛 Invalid URL；主线程已修对时这行不触发）。 */",
+    "  else if (p.url.indexOf(\"hiker://empty/\") === 0 && __config.host) { var __h58 = String(__config.host); if (__h58.charAt(__h58.length - 1) === \"/\") __h58 = __h58.slice(0, -1); p.url = __h58 + p.url.slice(\"hiker://empty\".length); }",
     "  var o = opts || {};",
     "  var method = (o.method || p.opts.method || \"GET\").toUpperCase();",
     "  var headers = {};",
