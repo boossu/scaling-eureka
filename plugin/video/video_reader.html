@@ -179,6 +179,12 @@ img{display:block}
 #log .dt.bad{color:var(--bad)}
 #log .ms{flex:none;font-size:10px;color:var(--faint);font-family:ui-monospace,Menlo,Consolas,monospace}
 #log .none{padding:16px 0;text-align:center;font-size:12px;color:var(--faint)}
+#log li{flex-wrap:wrap;cursor:pointer}
+#log .log-full{flex:1 1 100%;margin-top:6px;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,.04);box-shadow:inset 0 0 0 1px var(--border)}
+#log .log-full-url{font-size:11px;color:var(--faint);font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all;margin-bottom:6px}
+#log .log-full-text{font-size:12px;line-height:1.6;color:var(--text);white-space:pre-wrap;word-break:break-all}
+#log .log-copy{margin-top:8px;border-radius:9999px;padding:4px 14px;font-size:12px;color:var(--dim);box-shadow:inset 0 0 0 1px var(--border);background:rgba(255,255,255,.05)}
+#log .log-copy:active{background:rgba(255,255,255,.12)}
 /* ---------- 来源切换（v46：漫画同款卡片） ---------- */
 /* 漫画 #ruleRow 的 .rule-card 原样：两列宽卡、彩色图标方块（标题首字）+ 标题/作者/文件名，选中卡按配色高亮边框 + 淡底 + 圆点。配色照漫画的六档（绿/橙/蓝/粉/紫/青），按下标准六档轮换；色值写死（视频主题里没有这些变量，别引漫画的变量名）。 */
 .src-tabs{display:flex;flex-wrap:wrap;gap:10px;padding-top:16px}
@@ -492,13 +498,13 @@ img{display:block}
     <p class="player-hint">点画面播 / 停 · 拖进度条快进 · 旋转按钮切横竖屏</p>
   </section>
   <aside id="log" aria-label="请求日志">
-    <div class="lh"><h2>请求日志 <span id="logFilterLabel"></span> <span id="logCount">0 条</span></h2><div class="btns"><button type="button" id="logFilterBtn">全部</button><button type="button" id="logToggle">收起</button><button type="button" id="logClear">清空</button></div></div>
+    <div class="lh"><h2>请求日志 <span id="logFilterLabel"></span> <span id="logCount">0 条</span></h2><div class="btns"><button type="button" id="logFilterBtn">全部</button><button type="button" id="logCopyAll">复制全部</button><button type="button" id="logToggle">收起</button><button type="button" id="logClear">清空</button></div></div>
     <ol id="logList"></ol>
   </aside>
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 55;
+var PLUGIN_VERSION = 56;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -16206,7 +16212,7 @@ function bindPlayer() {
 
 /* ---------------- 请求日志（漫画插件 comic_reader.html 原样） ---------------- */
 
-var cmsLogState = { logs: [], logOpen: true, logFilter: "cur" }; /* v51：日志默认按当前源过滤（"cur"）；"all" 看全部。 */
+var cmsLogState = { logs: [], logOpen: true, logFilter: "cur", expanded: {} }; /* v51：日志默认按当前源过滤（"cur"）；"all" 看全部。v56：展开态（按日志 id 存，不动日志条目数据模型）。 */
 var logId = 0;
 function esc(s) { return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
 function nowTime() { var d = new Date(); function p(n) { return (n < 10 ? "0" : "") + n; } return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds()); }
@@ -16254,6 +16260,62 @@ function genLogCurSrc() {
   if (v === "registry" || v === "source") return "cms";
   return v || "xy";
 }
+/* v56：日志展开 + 复制——点条目看全文、复制单条/全部。
+   展开态只存视图状态 cmsLogState.expanded（按日志 id），不动日志条目数据
+   模型、不改任何取数/重试/Cookie 逻辑。复制走 clipboard.writeText，
+   不可用时回落临时 textarea + execCommand('copy')；成功打 toast。 */
+function genLogShown() {
+  var curSrc = genLogCurSrc();
+  var showAll = cmsLogState.logFilter === "all";
+  return cmsLogState.logs.filter(function (l) { return showAll || (l.src && l.src === curSrc); });
+}
+function genLogById(id) {
+  for (var i = 0; i < cmsLogState.logs.length; i++) if (cmsLogState.logs[i].id === id) return cmsLogState.logs[i];
+  return null;
+}
+function genLogCopyText(l) {
+  var parts = [l.time, l.label, l.detail];
+  if (l.url) parts.push(l.url);
+  parts.push((l.ms || 0) + "ms");
+  return parts.join(" ");
+}
+function genCopyText(text, okMsg) {
+  function done() { try { showToast(okMsg || "已复制"); } catch (e) {} }
+  function fail() { try { showToast("复制失败"); } catch (e) {} }
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { genCopyFallback(text, done, fail); });
+      return;
+    }
+  } catch (e) {}
+  genCopyFallback(text, done, fail);
+}
+function genCopyFallback(text, done, fail) {
+  try {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed"; ta.style.top = "0"; ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) {}
+    document.body.removeChild(ta);
+    if (ok) done(); else fail();
+  } catch (e) { fail(); }
+}
+function genLogCopyOne(id) {
+  var l = genLogById(id);
+  if (!l) return;
+  genCopyText(genLogCopyText(l), "已复制这条日志");
+}
+function genLogCopyAll() {
+  var shown = genLogShown();
+  if (!shown.length) { try { showToast("当前没有可复制的日志"); } catch (e) {} return; }
+  var lines = [];
+  for (var i = 0; i < shown.length; i++) lines.push(genLogCopyText(shown[i]));
+  genCopyText(lines.join("\n"), "已复制 " + shown.length + " 条日志");
+}
 function renderLog() {
   var ol = $("logList");
   if (!ol) return;
@@ -16261,7 +16323,7 @@ function renderLog() {
      logFilter "all" 时显示全部；无源字段的旧条目只在“全部”里出现。 */
   var curSrc = genLogCurSrc();
   var showAll = cmsLogState.logFilter === "all";
-  var shown = cmsLogState.logs.filter(function (l) { return showAll || (l.src && l.src === curSrc); });
+  var shown = genLogShown(); /* v56：可见条目抽成 helper（复制全部共用同一过滤）。 */
   var fl = $("logFilterLabel");
   if (fl) { var _fs = null; try { _fs = findSource(curSrc); } catch (e) {} fl.textContent = showAll ? "· 全部" : "· " + ((_fs && _fs.title) || curSrc); }
   var fb = $("logFilterBtn");
@@ -16274,10 +16336,18 @@ function renderLog() {
   var html = "";
   for (var i = 0; i < shown.length; i++) {
     var l = shown[i];
-    html += '<li title="' + esc(l.url) + '"><span class="dot ' + (l.ok ? "ok" : "bad") + '"></span>'
+    var open = !!cmsLogState.expanded[l.id]; /* v56：点条目展开看全文（再点收起）。 */
+    html += '<li data-logid="' + l.id + '"' + (open ? ' class="open"' : "") + ' title="' + esc(l.url) + '"><span class="dot ' + (l.ok ? "ok" : "bad") + '"></span>'
       + '<span class="tm">' + l.time + '</span><span class="lb">' + esc(l.label) + '</span>'
       + '<span class="dt' + (l.ok ? "" : " bad") + '">' + esc(l.detail) + '</span>'
-      + '<span class="ms">' + l.ms + 'ms</span></li>';
+      + '<span class="ms">' + l.ms + 'ms</span>';
+    if (open) {
+      html += '<div class="log-full">'
+        + (l.url ? '<div class="log-full-url">' + esc(l.url) + '</div>' : "")
+        + '<div class="log-full-text">' + esc(l.detail) + '</div>'
+        + '<button type="button" class="log-copy" data-copy="' + l.id + '">复制</button></div>';
+    }
+    html += '</li>';
   }
   ol.innerHTML = html;
 }
@@ -22592,7 +22662,20 @@ function cmsBoot() {
   var lf = $("logFilterBtn"); /* v51：日志过滤切换（当前源/全部）。 */
   if (lf) lf.addEventListener("click", function () { cmsLogState.logFilter = cmsLogState.logFilter === "all" ? "cur" : "all"; renderLog(); });
   var lc = $("logClear");
-  if (lc) lc.addEventListener("click", function () { cmsLogState.logs = []; renderLog(); });
+  if (lc) lc.addEventListener("click", function () { cmsLogState.logs = []; cmsLogState.expanded = {}; renderLog(); });
+  var lca = $("logCopyAll"); /* v56：复制当前可见的全部日志（每条一行，含完整详情）。 */
+  if (lca) lca.addEventListener("click", function () { genLogCopyAll(); });
+  var ll = $("logList"); /* v56：点条目展开/收起全文；点展开态里的“复制”只复制不切换展开。 */
+  if (ll) ll.addEventListener("click", function (e) {
+    var cp = e.target && e.target.closest ? e.target.closest("[data-copy]") : null;
+    if (cp) { e.stopPropagation(); genLogCopyOne(+cp.getAttribute("data-copy")); return; }
+    var li = e.target && e.target.closest ? e.target.closest("li[data-logid]") : null;
+    if (!li) return;
+    var id = +li.getAttribute("data-logid");
+    if (cmsLogState.expanded[id]) delete cmsLogState.expanded[id];
+    else cmsLogState.expanded[id] = true;
+    renderLog();
+  });
   var bd = $("btnBackDetail");
   if (bd) bd.addEventListener("click", function () {
     /* 详情页返回回 CMS 源列表（旧 v5 唯一 FAIL 的那项）：v4 的处理已先跑
