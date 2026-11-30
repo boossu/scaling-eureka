@@ -498,7 +498,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 54;
+var PLUGIN_VERSION = 55;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -16230,6 +16230,25 @@ function genLogWorkerFetched(srcId, list) {
   }
 }
 /* v51：当前选中的源 id——cms.view 是最后一次切换的视图（通用源为源 id，内置为 xy/kuwo/hongguo，CMS 注册/详情页为 cms）。 */
+/* v55：document.cookie 读数探针——只读、不改任何取数/重试/Cookie 逻辑。
+   列表取数完成时把当前 document.cookie 打进请求日志（带当前源字段），
+   手机上直接看插件页能看到多少 cookie。同一行同时打出原始串与
+   getCookie 式正则抠出的 ff_entry（空写“（空）”）；原始串截断到 200 字符。
+   localStorage 不用：它的数据不随 HTTP 请求发给服务端，替不了 cookie。 */
+function genLogDocCookie(srcId) {
+  var v = "";
+  try { v = String(document.cookie || ""); } catch (e) { v = ""; }
+  var ff = "";
+  try {
+    var m = v.match(/(?:^|;\s*)ff_entry=([^;]*)/);
+    if (m) { try { ff = decodeURIComponent(m[1]); } catch (e2) { ff = m[1]; } }
+  } catch (e) {}
+  var src = null;
+  try { src = findSource(srcId); } catch (e) {}
+  var label = (src && src.title) ? (src.title + "·document.cookie") : "document.cookie";
+  pushLog({ src: srcId, label: label, url: "", ok: true,
+    detail: "document.cookie: " + (v ? v.slice(0, 200) : "（空）") + " · ff_entry: " + (ff ? ff : "（空）"), ms: 0 });
+}
 function genLogCurSrc() {
   var v = (typeof cms !== "undefined" && cms.view) || "";
   if (v === "registry" || v === "source") return "cms";
@@ -17306,12 +17325,14 @@ function genLoadCategory(srcId, classKey, page, append) {
     st.cards = append ? st.cards.concat(cards) : cards;
     st.hasMore = cards.length > 0;
     st.loading = false; st.error = "";
+    genLogDocCookie(srcId); /* v55：document.cookie 读数（只读探针）。 */
     /* v43：过期加载回调不抢渲染——切走/删源后慢加载才回来时，只更新 state，
        不把旧状态渲染进共用列表、不把 genCur 指回已删的源。 */
     if (genCur === srcId && findSource(srcId)) renderGenBrowse(src);
   }).catch(function (e) {
     st.loading = false;
     st.error = e instanceof Error ? e.message : String(e);
+    genLogDocCookie(srcId); /* v55：document.cookie 读数（只读探针）。 */
     /* v43：过期加载回调不抢渲染（同 .then）。 */
     if (genCur === srcId && findSource(srcId)) renderGenBrowse(src);
   });
