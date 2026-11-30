@@ -5,5 +5,6 @@
   "reader": {
     "url": "https://raw.githubusercontent.com/boossu/scaling-eureka/main/plugin/live/live_reader.html",
     "sha256": "4bebc4ead59c7575c4fdf3b31f24292c87416adcf68c9adb9fbee3f1db6a4988"
-  }
+  },
+  "rules": []
 }
