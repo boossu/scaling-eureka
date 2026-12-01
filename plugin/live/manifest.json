@@ -1,10 +1,10 @@
 {
   "name": "直播",
-  "version": 14,
+  "version": 15,
   "updated": "2026-12-01",
   "reader": {
     "url": "https://raw.githubusercontent.com/boossu/scaling-eureka/main/plugin/live/live_reader.html",
-    "sha256": "3a9f6c8b07d36c9c8890faba244d79add579ff091565db5073e26c5a4b3cb802"
+    "sha256": "83da2914a22e16f5b70888b75c2a1e47bc51340f6da3e9ad5130e8faa71257ae"
   },
   "rules": []
 }
