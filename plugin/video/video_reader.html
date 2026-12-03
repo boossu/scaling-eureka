@@ -163,6 +163,7 @@ img{display:block}
 .hg-diag-page{padding-top:16px}
 .hg-diag-head{display:flex;align-items:center;gap:10px;border:1px solid var(--border);border-radius:16px;background:var(--surface);padding:12px;box-shadow:0 4px 16px rgba(0,0,0,.3)}
 .hg-diag-badge{flex:0 0 36px;height:36px;border-radius:12px;background:#c2255c;color:#fff;font-size:18px;font-weight:700;display:flex;align-items:center;justify-content:center}
+.gen-diag-badge{background:#2563eb}
 .hg-diag-titles{min-width:0}
 .hg-diag-title{display:block;font-size:14px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hg-diag-sub{display:block;font-size:12px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -459,6 +460,20 @@ img{display:block}
       <div id="hgDiagRetryWrap" class="hidden hg-diag-retry"><button type="button" class="pill-btn" id="btnHgDiagRetry">再试一次</button></div>
     </div>
   </section>
+  <!-- 通用播放诊断（v70：控制台 v43 同款八步，非红果来源；只在播放器里看） -->
+  <section id="viewGenDiag" class="hidden" aria-label="播放诊断">
+    <div class="hg-diag-page">
+      <div class="hg-diag-head">
+        <span class="hg-diag-badge gen-diag-badge" aria-hidden>诊</span>
+        <span class="hg-diag-titles">
+          <span class="hg-diag-title" id="genDiagTitle">播放诊断</span>
+          <span class="hg-diag-sub">点集跑 登录 → 取流 → 解码 → 播放 八步</span>
+        </span>
+      </div>
+      <div class="hg-diag-back"><button type="button" class="back-btn" id="btnGenDiagBack">‹ 返回播放器</button></div>
+      <div id="genDiagPagePanel" aria-label="播放诊断步骤"></div>
+    </div>
+  </section>
   <section id="viewPlayer" class="hidden">
     <div style="padding-top:16px" class="player-head">
       <button type="button" class="back-btn" id="btnBackPlayerTop">‹ 返回详情</button>
@@ -513,7 +528,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 69;
+var PLUGIN_VERSION = 70;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14283,11 +14298,14 @@ HevcFallbackPlayer.prototype.load = async function (sources) {
   this.setState("loading");
   this.resetEpisode();
   this.prepareAudioEarly();
+  /* v70：通用诊断——编码探测（⑥）与取流（④/⑦）的观测点；diagPhase 记失败落在取流/解包/WASM 哪一段。 */
+  var diagPhase = "fetch";
   for (var u = 0; u < sources.length; u++) {
     if (!sources[u]) continue;
     var codec = await this.probeCodec(sources[u]);
     if (codec) {
       if (!/^(hvc1|hev1)/i.test(codec)) { this.resetEpisode(); throw new Error(NOT_HEVC_SENTINEL); }
+      if (typeof genDiagSet === "function") genDiagSet("decode", "run", "编码 " + codec + " · 探 moov…");
       break;
     }
     break; /* 探不到就走完整下载再判 */
@@ -14302,15 +14320,25 @@ HevcFallbackPlayer.prototype.load = async function (sources) {
   if (!bytes) {
     /* 独立阅读器没有服务端代理：直连失败就如实报错，不静默、不编数据。 */
     var msg = "视频取不回来：" + (lastErr || "直连失败");
+    if (typeof genDiagFail === "function") genDiagFail("fetch", msg);
     this.setState("error", msg);
     if (this.events.onError) this.events.onError(msg);
     throw new Error(msg);
   }
+  if (typeof genDiagSet === "function") {
+    genDiagSet("fetch", "ok", "直连 · 已取回 " + (bytes.byteLength / 1048576).toFixed(1) + " MB");
+    genDiagSet("fetchAll", "ok", "已取回 " + (bytes.byteLength / 1048576).toFixed(1) + " MB");
+  }
+  diagPhase = "demux";
   var sizeBytes = bytes.byteLength;
   try {
     this.demuxVideo(bytes);
+    if (typeof genDiagSet === "function") genDiagSet("decode", "ok", this.videoCodec + " · " + this.videoW + "x" + this.videoH + " · 样本 " + this.samples.length + " 个");
+    diagPhase = "audio";
     var audioSegs = this.demuxAudio(bytes);
+    diagPhase = "wasm";
     this.decoder = await getHevcDecoder();
+    if (typeof genDiagSet === "function") genDiagSet("wasm", "ok", "WASM 解码器已加载");
     if (seq !== this.loadSeq || this.destroyed) return null;
     this.decoder.flush();
     if (this.paramSets) this.decoder.feed(this.paramSets);
@@ -14322,6 +14350,11 @@ HevcFallbackPlayer.prototype.load = async function (sources) {
   } catch (e) {
     if (e instanceof Error && e.message === NOT_HEVC_SENTINEL) { this.resetEpisode(); throw e; }
     var m = e instanceof Error ? e.message : String(e);
+    /* v70：通用诊断——按 diagPhase 把失败记到对应步（解包/音频归解码，WASM 加载失败记第 ⑤ 步）。 */
+    if (typeof genDiagFail === "function") {
+      if (diagPhase === "wasm") genDiagFail("wasm", e);
+      else genDiagFail("decode", e);
+    }
     this.setState("error", m);
     if (this.events.onError) this.events.onError(m);
     throw e;
@@ -15050,6 +15083,9 @@ function showView(name) {
   /* v65：切视图时诊断页一律收起（只留一个诊断面；进播放器走 hgDiagToPlayer）。 */
   var _hgD = $("viewHgDiag"); if (_hgD) _hgD.classList.add("hidden");
   hgDiagPageVisible = false;
+  /* v70：通用诊断页同款收起。 */
+  var _gd = $("viewGenDiag"); if (_gd) _gd.classList.add("hidden");
+  genDiagPageVisible = false;
   /* v30：播放器是详情页上的浮层，不再另起一页——showView("player") 只掀开
      浮层，不隐藏详情页（详情页留在底下，关浮层即回来）；其它视图照旧
      切换并停播。 */
@@ -15598,6 +15634,8 @@ function startFallback(srcs, token) {
   if (srcs && srcs.some(function (u) { return cmsIsHlsUrl(u); })) return Promise.resolve();
   var fb = getFallbackPlayer();
   if (!fb) return Promise.resolve();
+  /* v70：通用诊断第 ⑤ 步——WASM 解码器开始加载（完成记在 fb.load 里 getHevcDecoder 之后）。 */
+  if (typeof genDiagSet === "function") genDiagSet("wasm", "run", "WASM 解码器加载中…");
   return fb.load(srcs).then(function (info) {
     if (token !== player.loadToken || !info) return;
     player.duration = info.duration;
@@ -15608,12 +15646,18 @@ function startFallback(srcs, token) {
     if (token !== player.loadToken) return;
     if (e instanceof Error && e.message === NOT_HEVC_SENTINEL) {
       /* 这集不是 HEVC（如 H.264）：回落解不了，交回原生 <video>。只切一次，防两边来回跳。 */
+      if (typeof genDiagSet === "function") {
+        genDiagSet("wasm", "skip", "非 HEVC，不加载 WASM");
+        genDiagSet("decode", "fail", "非 HEVC（如 H.264），回落解不了，切原生");
+        genDiagSet("fetchAll", "skip", "原生边下边播，不取整集");
+      }
       if (!player.h264Redirect) {
         player.h264Redirect = true;
         player.loadState = "";
         setMode("native");
         loadNative();
       } else {
+        if (typeof genDiagSet === "function") genDiagSet("play", "fail", "这一集原生也播不了（可能是地址过期），请回详情重进一次。");
         player.playError = "这一集原生也播不了（可能是地址过期），请回详情重进一次。";
         renderCenter();
       }
@@ -15676,6 +15720,27 @@ function loadNative(waitForData) {
 function loadCurrentEpisode() {
   var token = player.loadToken;
   player.nativeToken = token;
+  /* v70：通用八步诊断（非红果）：每集重跑链时重置，①② 在此记；③④ 各分支记；⑤⑥⑦⑧ 由回落/原生/HLS 观测点记。红果走 hgDiag*，不动。 */
+  if (player.detail && !player.detail.hongguo) {
+    genDiagReset(genDiagTitleFor(player.detail));
+    if (player.detail.cms) {
+      genDiagSetName("login", "① 源就绪");
+      genDiagSet("login", "ok", "CMS 无需登录 · 源已选");
+    } else if (player.detail.kuwo) {
+      genDiagSet("login", "skip", "酷短剧无需登录");
+    } else if (player.detail.generic) {
+      genDiagSet("login", "skip", "通用源无需登录");
+    } else if (typeof headersCache !== "undefined" && headersCache) {
+      genDiagSet("login", "ok", "复用已登录 token");
+    } else {
+      genDiagSet("login", "skip", "详情已取回，无需重复登录");
+    }
+    var _ep0 = player.detail.episodes[player.index];
+    genDiagSet("detail", "ok", "共 " + player.detail.episodes.length + " 集 · 本集第 " + (_ep0 ? _ep0.num : player.index + 1) + " 集");
+    genDiagSet("epaddr", "run", "取集中地址…");
+  } else if (player.detail && player.detail.hongguo) {
+    genDiagActive = false; /* 红果集不进通用诊断，旧记录失效 */
+  }
   if (player.detail && player.detail.cms) { return cmsLoadCurrentEpisode(token); }
   if (player.detail && player.detail.kuwo) { return kwLoadCurrentEpisode(token); }
   if (player.detail && player.detail.hongguo) { return hgLoadCurrentEpisode(token); }
@@ -15683,11 +15748,22 @@ function loadCurrentEpisode() {
   var ep = player.detail.episodes[player.index];
   player.sources = xyPlaySources(ep);
   player.srcIdx = 0;
+  if (!player.sources[0]) {
+    genDiagFail("epaddr", "这集没有播址");
+    player.playError = "这集没有播址";
+    renderCenter();
+    return Promise.resolve();
+  }
+  genDiagSet("epaddr", "ok", "共 " + player.sources.length + " 个源 · " + genDiagHost(player.sources[0]));
   var useFallback = !canPlayHevcNative();
   if (useFallback) {
+    genDiagSet("fetch", "run", "直连取流中…");
     setMode("fallback");
     return startFallback(player.sources, token);
   }
+  genDiagSet("fetch", "run", "原生直连取流中…");
+  genDiagSet("wasm", "skip", "原生播放，不走 WASM");
+  genDiagSet("fetchAll", "skip", "原生边下边播，不取整集");
   setMode("native");
   loadNative();
   return Promise.resolve();
@@ -15757,6 +15833,8 @@ function playEpisode(index, opts) {
     onFirstFrame: function (info) {
       if (token !== player.loadToken) return;
       player.duration = info.duration;
+      /* v70：通用诊断第 ⑧ 步——首帧已出即画面正常（声音状态由 onAudio 补）。 */
+      if (typeof genDiagSet === "function") { genDiagPic = true; genDiagPlayMode = "WASM 软解"; genDiagUpdatePlay(); }
       player._hgStarted = true; /* v14 回落路：首帧即起播，onProgress 不再写加载条 */
       /* v18：回落起播即清掉陈旧的 playError（MSE 尝试留下的误报错
          不许盖住已在播的画面）。 */
@@ -15767,6 +15845,8 @@ function playEpisode(index, opts) {
     },
     onError: function (msg) {
       if (token !== player.loadToken) return;
+      /* v70：通用诊断——播放中报错，记到当前正在跑的那一步（已跑完则第 ⑧ 步记 fail）。 */
+      if (typeof genDiagFailCurrent === "function") genDiagFailCurrent(msg);
       player.playError = msg;
       renderCenter();
     },
@@ -15777,6 +15857,8 @@ function playEpisode(index, opts) {
     },
     onLoadProgress: function (loaded, total) {
       if (token !== player.loadToken) return;
+      /* v70：通用诊断第 ⑦ 步实时进度（取流中 X / Y MB（Z%））；首个进度到时第 ④ 步记 ok。 */
+      if (typeof genDiagProgress === "function") genDiagProgress(loaded, total);
       player.loadState = total > 0
         ? "正在加载 " + (loaded / 1048576).toFixed(1) + " / " + (total / 1048576).toFixed(1) + " MB"
         : "正在加载 " + (loaded / 1048576).toFixed(1) + " MB";
@@ -15788,6 +15870,8 @@ function playEpisode(index, opts) {
     },
     onAudio: function (s) {
       if (token !== player.loadToken) return;
+      /* v70：通用诊断第 ⑧ 步——声音状态补进播放判定。 */
+      if (typeof genDiagSet === "function") { genDiagAud = s; genDiagUpdatePlay(); }
       setAudioStatus(s);
     }
   };
@@ -15882,13 +15966,23 @@ function onVideoError() {
   }
   if (player.srcIdx + 1 < player.sources.length) {
     player.srcIdx += 1;
+    /* v70：通用诊断——换源重取，第 ④ 步重记 run。 */
+    if (typeof genDiagSet === "function") genDiagSet("fetch", "run", "换源直连取流中…");
     loadNative();
     return;
   }
   if (player.h264Redirect) {
+    if (typeof genDiagSet === "function") genDiagSet("play", "fail", "原生播不了这一集（可能是地址过期）；WASM 回落只解 HEVC。");
     player.playError = "原生播不了这一集（可能是地址过期）；WASM 回落只解 HEVC。";
     renderCenter();
     return;
+  }
+  /* v70：通用诊断——原生失败切 WASM 回落：第 ④/⑤/⑦ 步重记 run，⑥ 解码回 pending 等回落重探。 */
+  if (typeof genDiagSet === "function") {
+    genDiagSet("fetch", "run", "WASM 直连取流中…");
+    genDiagSet("wasm", "run", "原生失败，切 WASM 回落…");
+    genDiagSet("decode", "pending", "");
+    genDiagSet("fetchAll", "run", "取流中…");
   }
   player.playError = "";
   setMode("fallback");
@@ -15931,6 +16025,18 @@ function bindPlayer() {
     var hadLoadText = !!player.loadState;
     if (hadLoadText) player.loadState = "";
     setPlaying(true); setAudioStatus("ok"); hideCenterBtn();
+    /* v70：通用诊断——原生/HLS 路起播即画面+声音都正常：⑥ 解码记 ok，⑦ 分片/HLS 记 ok，⑧ 播放判定记 ok（回落路不走这里，首帧/声音另由 fbEvents 记）。 */
+    if (typeof genDiagSet === "function" && player.mode !== "fallback" && !(player.detail && player.detail.hongguo)) {
+      var _pv = E.video;
+      var _isHls = player.mode === "hls" || (player.detail && cmsIsHlsUrl(player.sources[player.srcIdx] || ""));
+      if (_isHls) {
+        genDiagSet("decode", "ok", "清单已解析 · HLS");
+        genDiagSet("fetchAll", "ok", "分片播放中 · HLS");
+      } else {
+        if (genDiagStageStatus("decode") !== "ok") genDiagSet("decode", "ok", "原生解码 · " + (_pv.videoWidth || 0) + "x" + (_pv.videoHeight || 0));
+      }
+      genDiagPic = true; genDiagAud = "ok"; genDiagPlayMode = _isHls ? "HLS" : "原生播放"; genDiagUpdatePlay();
+    }
     if (hadLoadText) renderCenter();
     /* v41：原生路自动解音兜底——不再以 _nativeAutoUnmuted 为门。nativeKickPlay
        已把它置 true，若手机平台播放器在起播时又把静音贴回去，这道兜底原先
@@ -16027,7 +16133,12 @@ function bindPlayer() {
   E.prevBtn.addEventListener("click", function () { if (player.index > 0) playEpisode(player.index - 1); });
   E.nextBtn.addEventListener("click", function () { if (player.index < player.detail.episodes.length - 1) playEpisode(player.index + 1); });
   E.epBtn.addEventListener("click", function () { E.sheet.classList.toggle("hidden"); });
-  E.diagBtn.addEventListener("click", function () { if (player.detail && player.detail.hongguo) hgDiagPageShowFromPlayer(); });
+  E.diagBtn.addEventListener("click", function () {
+    if (!player.detail) return;
+    /* v70：红果进红果诊断页，其它来源进通用诊断页；都只展示已记录的八步，不重跑链。 */
+    if (player.detail.hongguo) hgDiagPageShowFromPlayer();
+    else genDiagPageShowFromPlayer();
+  });
   $("btnEpSheetClose").addEventListener("click", function () { E.sheet.classList.add("hidden"); });
   E.rateBtn.addEventListener("click", cycleRate);
   E.qualityBtn.addEventListener("click", function () {
@@ -17352,13 +17463,26 @@ function genRunLazy(st, cap, baseUrl) {
 function genPlayDirectUrl(url, token) {
   player.sources = [url];
   player.srcIdx = 0;
+  /* v70：通用诊断——通用源第 ③ 步记 ok，第 ④ 步进取流。 */
+  if (typeof genDiagSet === "function") { genDiagSet("epaddr", "ok", (cmsIsHlsUrl(url) ? "m3u8" : "mp4") + " · " + genDiagHost(url)); genDiagSet("fetch", "run", "取流中…"); }
   if (cmsIsHlsUrl(url)) {
-    if (cmsCanPlayHlsNative()) { setMode("native"); loadNative(true); } /* v41：HLS 有数据才起播 */
+    /* v70：通用诊断——m3u8 不硬套 WASM 八步，⑤⑥⑦ 改名走 HLS 链。 */
+    if (typeof genDiagSet === "function") {
+      genDiagSetName("wasm", "⑤ HLS 探针");
+      genDiagSetName("decode", "⑥ 清单校验");
+      genDiagSetName("fetchAll", "⑦ 分片进度");
+      genDiagSet("wasm", "run", "hls.js 加载中…");
+    }
+    if (cmsCanPlayHlsNative()) {
+      if (typeof genDiagSet === "function") { genDiagSet("wasm", "ok", "原生 HLS 可播"); genDiagSet("decode", "run", "等清单…"); }
+      setMode("native"); loadNative(true);
+    } /* v41：HLS 有数据才起播 */
     else { cmsLoadHls(url, token); }
     return Promise.resolve();
   }
   /* 直链 mp4 先走原生（多数是 H.264）；原生播不了（HEVC 且设备不支持）
      时 onVideoError 会回落 WASM。 */
+  if (typeof genDiagSet === "function") { genDiagSet("wasm", "skip", "原生播放，不走 WASM"); genDiagSet("fetchAll", "skip", "原生边下边播，不取整集"); }
   setMode("native");
   loadNative();
   return Promise.resolve();
@@ -17369,6 +17493,7 @@ function genLoadCurrentEpisode(token) {
   var ep = player.detail.episodes[player.index];
   var url = ep ? ep.url : "";
   if (!url) {
+    if (typeof genDiagFail === "function") genDiagFail("epaddr", "这集没有播址");
     player.playError = "这集没有播址";
     renderCenter();
     return Promise.resolve();
@@ -17395,10 +17520,13 @@ function genLoadCurrentEpisode(token) {
     }
     player.loadState = "正在取播址…";
     renderCenter();
+    /* v70：通用诊断——通用源 lazy 取址进第 ③ 步 run。 */
+    if (typeof genDiagSet === "function") genDiagSet("epaddr", "run", "取集中地址（lazy 解析）…");
     return genRunLazy(st, cap, marker.base).then(function (addr) {
       if (token !== player.loadToken) return;
       var clean = genIsDirectUrl(addr) ? addr : genExtractMediaUrl(addr);
       if (!clean || !genIsDirectUrl(clean)) {
+        if (typeof genDiagFail === "function") genDiagFail("epaddr", "lazyRule() 算出的地址不是直链（mp4/m3u8），播不了：" + String(addr).slice(0, 80));
         player.loadState = "";
         player.playError = "lazyRule() 算出的地址不是直链（mp4/m3u8），播不了：" + String(addr).slice(0, 80);
         renderCenter();
@@ -17408,12 +17536,14 @@ function genLoadCurrentEpisode(token) {
       return genPlayDirectUrl(clean, token);
     }).catch(function (e) {
       if (token !== player.loadToken) return;
+      if (typeof genDiagFail === "function") genDiagFail("epaddr", e);
       player.loadState = "";
       player.playError = "取播址失败：" + (e instanceof Error ? e.message : String(e));
       renderCenter();
     });
   }
   if (!genIsDirectUrl(url)) {
+    if (typeof genDiagFail === "function") genDiagFail("epaddr", "该集地址不是直链（mp4/m3u8），引擎本期只播直链");
     player.playError = "该集地址不是直链（mp4/m3u8），引擎本期只播直链";
     renderCenter();
     return Promise.resolve();
@@ -18697,12 +18827,20 @@ function cmsLoadHls(url, token) {
       var code = (data.response && data.response.code) ? ("，HTTP " + data.response.code) : "";
       var msg = "HLS 播失败（" + (data.details || data.type || "error") + code + "），地址可能已失效或被 CDN 拦截。";
       player.playError = msg;
+      /* v70：通用诊断——HLS 致命错记到当前正在跑的那一步。 */
+      if (typeof genDiagFailCurrent === "function") genDiagFailCurrent(msg);
       pushLog({ label: "播放·HLS 失败", url: url, ok: false, detail: msg, ms: 0 });
       renderCenter();
     });
     hls.on(HlsCtor.Events.MANIFEST_PARSED, function () {
       if (token !== player.loadToken) return;
       player.loadState = "";
+      /* v70：通用诊断——清单已解析：第 ④ 步与第 ⑥ 步记 ok，第 ⑦ 步进分片加载。 */
+      if (typeof genDiagSet === "function") {
+        genDiagSet("fetch", "ok", "清单已解析");
+        genDiagSet("decode", "ok", "清单已解析");
+        genDiagSet("fetchAll", "run", "分片加载中…");
+      }
       var v = playerEls().video;
       /* v41：HLS 与红果同款——清单到了不等于有数据，等 canplay 再起播
          （kickNativeWhenReady；v28 的静音起播+同步解音仍在里面）。 */
@@ -18712,10 +18850,13 @@ function cmsLoadHls(url, token) {
     cmsSetHlsMode();
     hls.loadSource(url);
     hls.attachMedia(playerEls().video);
+    /* v70：通用诊断——hls.js 已附着，第 ⑤ 步记 ok。 */
+    if (typeof genDiagSet === "function") genDiagSet("wasm", "ok", "hls.js 已附着");
   }).catch(function () {
     if (token !== player.loadToken) return;
     player.loadState = "";
     player.playError = "hls.js 加载失败，播不了这个 m3u8。";
+    if (typeof genDiagFail === "function") genDiagFail("wasm", "hls.js 加载失败");
     renderCenter();
   });
   return Promise.resolve();
@@ -18744,17 +18885,41 @@ function cmsLoadCurrentEpisode(token) {
   var url = ep ? ep.url : "";
   player.sources = [url];
   player.srcIdx = 0;
+  if (!url) {
+    if (typeof genDiagFail === "function") genDiagFail("epaddr", "这集没有播址");
+    player.playError = "这集没有播址";
+    renderCenter();
+    return Promise.resolve();
+  }
+  if (typeof genDiagSet === "function") genDiagSet("epaddr", "ok", (cmsIsHlsUrl(url) ? "m3u8" : "mp4") + " · " + genDiagHost(url));
   if (cmsIsHlsUrl(url)) {
+    /* v70：通用诊断——m3u8 不硬套 WASM 八步，⑤⑥⑦ 改名走 HLS 链（探针/清单校验/分片进度）。 */
+    if (typeof genDiagSet === "function") {
+      genDiagSetName("wasm", "⑤ HLS 探针");
+      genDiagSetName("decode", "⑥ 清单校验");
+      genDiagSetName("fetchAll", "⑦ 分片进度");
+      genDiagSet("fetch", "run", "HLS 清单拉取中…");
+    }
     if (cmsCanPlayHlsNative()) {
+      if (typeof genDiagSet === "function") { genDiagSet("wasm", "ok", "原生 HLS 可播"); genDiagSet("decode", "run", "等清单…"); }
       setMode("native");
       loadNative(true); /* v41：HLS 有数据才起播 */
     } else {
+      if (typeof genDiagSet === "function") genDiagSet("wasm", "run", "hls.js 加载中…");
       cmsLoadHls(url, token);
     }
     return Promise.resolve();
   }
   var useFallback = !canPlayHevcNative();
-  if (useFallback) { setMode("fallback"); return startFallback(player.sources, token); }
+  if (useFallback) {
+    if (typeof genDiagSet === "function") genDiagSet("fetch", "run", "直连取流中…");
+    setMode("fallback"); return startFallback(player.sources, token);
+  }
+  if (typeof genDiagSet === "function") {
+    genDiagSet("fetch", "run", "原生直连取流中…");
+    genDiagSet("wasm", "skip", "原生播放，不走 WASM");
+    genDiagSet("fetchAll", "skip", "原生边下边播，不取整集");
+  }
   setMode("native");
   loadNative();
   return Promise.resolve();
@@ -18938,12 +19103,15 @@ function kwLoadCurrentEpisode(token) {
   var ep = player.detail.episodes[player.index];
   var vid = ep ? ep.vid : "";
   if (!vid) {
+    if (typeof genDiagFail === "function") genDiagFail("epaddr", "这集没有播址");
     player.playError = "这集没有播址";
     renderCenter();
     return Promise.resolve();
   }
   /* 播址点播那一刻现取现用（带签名的 302 地址会过期），不缓存；不 HEAD 校验，
      直接交给 video 元素（原生会自动跟 302）。 */
+  /* v70：通用诊断——酷短剧第 ③ 步进取址。 */
+  if (typeof genDiagSet === "function") genDiagSet("epaddr", "run", "取集中地址…");
   return fetchText(KW_PLAY_TEMPLATE + encodeURIComponent(vid)).then(function (text) {
     if (token !== player.loadToken) return;
     /* mobi.s 的字段顺序随机：format=mp4 跟在 url= 行后面时服务端漏了换行，
@@ -18956,12 +19124,15 @@ function kwLoadCurrentEpisode(token) {
       url = m2 ? m2[1].trim() : "";
     }
     if (!url) throw new Error("播址解析失败");
+    /* v70：通用诊断——酷短剧第 ③ 步记 ok，第 ④ 步进取流（原生边下边播）。 */
+    if (typeof genDiagSet === "function") { genDiagSet("epaddr", "ok", genDiagHost(url)); genDiagSet("fetch", "run", "取流中…"); genDiagSet("wasm", "skip", "原生播放，不走 WASM"); genDiagSet("fetchAll", "skip", "原生边下边播，不取整集"); }
     player.sources = [url];
     player.srcIdx = 0;
     setMode("native");
     loadNative();
   }).catch(function (e) {
     if (token !== player.loadToken) return;
+    if (typeof genDiagFail === "function") genDiagFail("epaddr", e);
     player.playError = "取播址失败：" + (e instanceof Error ? e.message : String(e));
     renderCenter();
   });
@@ -21234,8 +21405,8 @@ function renderQualityBtn() {
 function renderHgDiagBtn() {
   var b = $("btnHgDiag");
   if (!b) return;
-  /* v67：诊断入口只在红果播放器里出现，点开即看本集八步状态（不重跑链）。 */
-  b.classList.toggle("hidden", !(player.detail && player.detail.hongguo));
+  /* v70：诊断入口所有来源都有——红果看红果八步，其它来源看通用八步（只在播放器里）。 */
+  b.classList.toggle("hidden", !player.detail);
 }
 /* ---------------- 红果 v14 流式（边播边加载） ----------------
    会话（HG_CENC.openStream）边下边解密边回调 onChunk；块路由：
@@ -21790,6 +21961,183 @@ function hgDiagToPlayer() {
   showView("player");
   enterFullscreen(player.orientation || "portrait");
 }
+/* ---------------- v70：通用播放诊断（控制台 v43 同款八步，非红果来源） ----------------
+   红果的八步在 hgDiag* 里；星芽/CMS 等非红果来源照同一套记八步，只在播放器里
+   看：点集直接进播放器（v68 规矩，不加播前诊断页），链在后台跑、每步状态记进
+   诊断页（#viewGenDiag），播放器里点「诊断」查看；返回回播放器，不重跑链。
+   ①登录 ②详情取流 ③集数地址 ④取流 ⑤WASM 加载 ⑥解码（编码探测·moov）
+   ⑦取回整集（带实时进度 X / Y MB（Z%），红果第 ⑦ 步同款）⑧播放判定（画面·声音）。
+   CMS m3u8 不硬套 WASM 八步：⑤⑥⑦ 改名走 HLS 链（探针/清单校验/分片进度）。 */
+var GEN_DIAG_DEFS = [
+  { id: "login", name: "① 登录" },
+  { id: "detail", name: "② 详情取流" },
+  { id: "epaddr", name: "③ 集数地址" },
+  { id: "fetch", name: "④ 取流" },
+  { id: "wasm", name: "⑤ WASM 加载" },
+  { id: "decode", name: "⑥ 解码（编码探测·moov）" },
+  { id: "fetchAll", name: "⑦ 取回整集" },
+  { id: "play", name: "⑧ 播放判定（画面·声音）" }
+];
+var genDiagStages = [];
+var genDiagCurrent = "";
+var genDiagActive = false;
+var genDiagPageVisible = false;
+var genDiagReturnFs = false; /* v70：从播放器进诊断页时播放器是否在全屏，返回时恢复 */
+var genDiagTitle = "";
+var genDiagPic = false; /* v70：⑧ 播放判定——首帧已出 */
+var genDiagAud = ""; /* v70：⑧ 播放判定——声音状态（ok/failed/""） */
+var genDiagPlayMode = ""; /* v70：⑧ 播放判定——WASM 软解 / 原生播放 / HLS */
+var genDiagLastProgAt = 0; /* v70：第 ⑦ 步进度节流（250ms） */
+function genDiagTitleFor(d) {
+  if (!d) return "播放诊断";
+  if (d.cms) return "CMS采集 · 播放诊断";
+  if (d.kuwo) return "酷短剧 · 播放诊断";
+  if (d.generic) return "通用源 · 播放诊断";
+  return "星芽短剧 · 播放诊断";
+}
+function genDiagReset(title) {
+  genDiagStages = GEN_DIAG_DEFS.map(function (d) { return { id: d.id, name: d.name, status: "pending", detail: "" }; });
+  genDiagCurrent = "";
+  genDiagActive = true;
+  genDiagTitle = title || "播放诊断";
+  genDiagPic = false; genDiagAud = ""; genDiagPlayMode = "";
+  genDiagLastProgAt = 0;
+  genDiagRender();
+}
+function genDiagStageStatus(id) {
+  for (var i = 0; i < genDiagStages.length; i++) {
+    if (genDiagStages[i].id === id) return genDiagStages[i].status;
+  }
+  return "";
+}
+function genDiagSet(id, status, detail) {
+  if (!genDiagActive) return;
+  if (player.detail && player.detail.hongguo) return; /* 红果走 hgDiag*，不进通用诊断 */
+  for (var i = 0; i < genDiagStages.length; i++) {
+    if (genDiagStages[i].id === id) {
+      genDiagStages[i].status = status;
+      genDiagStages[i].detail = detail || "";
+      break;
+    }
+  }
+  if (status === "run") genDiagCurrent = id;
+  genDiagRender();
+  /* v70：不像 hgDiagSet 那样在第 ⑧ 步通过时自动进播放器——播放器已经在播，诊断只做展示。 */
+}
+function genDiagSetName(id, name) {
+  if (!genDiagActive) return;
+  for (var i = 0; i < genDiagStages.length; i++) {
+    if (genDiagStages[i].id === id) { genDiagStages[i].name = name; break; }
+  }
+  genDiagRender();
+}
+function genDiagSkipRest(fromId, why) {
+  if (!genDiagActive) return;
+  var order = GEN_DIAG_DEFS.map(function (d) { return d.id; });
+  var at = order.indexOf(fromId);
+  for (var i = 0; i < genDiagStages.length; i++) {
+    if (order.indexOf(genDiagStages[i].id) > at && genDiagStages[i].status === "pending") {
+      genDiagStages[i].status = "skip";
+      genDiagStages[i].detail = why;
+    }
+  }
+  genDiagRender();
+}
+function genDiagFail(id, err, skipWhy) {
+  if (!genDiagActive || !id) return;
+  var msg = err instanceof Error ? err.message : String(err);
+  if (genDiagStageStatus(id) !== "fail") genDiagSet(id, "fail", msg);
+  genDiagSkipRest(id, skipWhy || "上一步失败，后面没有可继续的输入。");
+  /* 链断时把还挂着 run 的步也收成 skip（未完成），不留悬空的运行态。 */
+  for (var i = 0; i < genDiagStages.length; i++) {
+    if (genDiagStages[i].status === "run") { genDiagStages[i].status = "skip"; genDiagStages[i].detail = "未完成"; }
+  }
+  genDiagRender();
+}
+function genDiagFailCurrent(err) {
+  if (!genDiagActive) return;
+  for (var i = 0; i < genDiagStages.length; i++) {
+    if (genDiagStages[i].status === "run") { genDiagFail(genDiagStages[i].id, err); return; }
+  }
+  if (genDiagStageStatus("play") === "ok") genDiagSet("play", "fail", err instanceof Error ? err.message : String(err));
+}
+function genDiagRender() {
+  var p = $("genDiagPagePanel");
+  if (!p) return;
+  if (!genDiagActive || !genDiagStages.length || !(player.detail && !player.detail.hongguo)) {
+    p.innerHTML = "";
+    return;
+  }
+  var t = $("genDiagTitle"); if (t) t.textContent = genDiagTitle || "播放诊断";
+  var failed = null, allOk = true, running = false;
+  for (var i = 0; i < genDiagStages.length; i++) {
+    var s = genDiagStages[i];
+    if (s.status === "fail") failed = s;
+    if (s.status !== "ok") allOk = false;
+    if (s.status === "run") running = true;
+  }
+  var box = el("div", "hg-diag");
+  var h = el("h3", "", "播放诊断（登录 → 取流 → 解码 → 播放）");
+  h.appendChild(el("span", "hg-diag-status", failed ? "卡在第 " + (genDiagStages.indexOf(failed) + 1) + " 步" : allOk ? "八步全通" : running ? "运行中…" : ""));
+  box.appendChild(h);
+  var ol = el("ol");
+  for (var j = 0; j < genDiagStages.length; j++) {
+    var s2 = genDiagStages[j];
+    var li = el("li", s2.status);
+    li.appendChild(el("span", "n", s2.status === "ok" ? "✓" : s2.status === "fail" ? "✕" : String(j + 1)));
+    var tx = el("span", "");
+    tx.appendChild(el("span", "t", s2.name));
+    if (s2.detail) tx.appendChild(el("span", "d", s2.detail));
+    li.appendChild(tx);
+    ol.appendChild(li);
+  }
+  box.appendChild(ol);
+  box.appendChild(el("p", "note", "说明：WASM 回落发生在已取到流之后——流已取到但原生/MSE 播不了时才切软解。第 ④ 步取流就失败（地址过期/HTTP 错误）时没有流，不存在回落一说；那种情况看第 ①–④ 步与请求日志里的 HTTP 状态。"));
+  p.innerHTML = "";
+  p.appendChild(box);
+}
+function genDiagHost(url) {
+  try {
+    var u = String(url || "");
+    var m = u.match(/^https?:\/\/([^\/:?#]+)/i);
+    return m ? m[1] : (u.slice(0, 40) || "未知地址");
+  } catch (e) { return "未知地址"; }
+}
+function genDiagFmtMB(n) { return (n / 1048576).toFixed(1) + " MB"; }
+/* v70：第 ⑦ 步实时进度（取流中 X / Y MB（Z%），红果第 ⑦ 步同款），250ms 节流；首个进度到时第 ④ 步记 ok（流已通）。 */
+function genDiagProgress(loaded, total) {
+  if (!genDiagActive) return;
+  if (genDiagStageStatus("fetch") === "run") genDiagSet("fetch", "ok", "直连 · 已到 " + genDiagFmtMB(loaded));
+  var now = Date.now();
+  if (now - genDiagLastProgAt < 250 && loaded !== total) return;
+  genDiagLastProgAt = now;
+  genDiagSet("fetchAll", "run", "取流中 " + genDiagFmtMB(loaded) + (total > 0 ? " / " + genDiagFmtMB(total) + "（" + Math.round(loaded / total * 100) + "%）" : ""));
+}
+/* v70：第 ⑧ 步播放判定（画面·声音）——首帧出即画面正常，声音状态随后补；原生/HLS 路首个 playing 事件即画面+声音都正常。 */
+function genDiagUpdatePlay() {
+  if (!genDiagActive || !genDiagPic) return;
+  var mode = genDiagPlayMode || (player.mode === "fallback" ? "WASM 软解" : player.mode === "hls" ? "HLS" : "原生播放");
+  var d = "画面正常" + (genDiagAud === "ok" ? " · 声音正常" : genDiagAud === "failed" ? " · 声音失败" : " · 声音检测中") + " · " + mode;
+  genDiagSet("play", "ok", d);
+}
+function genDiagPageShow() {
+  if (isFs()) exitFullscreen();
+  $("viewBrowse").classList.add("hidden");
+  $("viewDetail").classList.add("hidden");
+  $("viewPlayer").classList.add("hidden");
+  $("viewGenDiag").classList.remove("hidden");
+  genDiagPageVisible = true;
+  var _gdb = $("btnGenDiagBack"); if (_gdb) _gdb.textContent = "‹ 返回播放器";
+  window.scrollTo(0, 0);
+}
+function genDiagPageShowFromPlayer() {
+  genDiagReturnFs = isFs();
+  genDiagPageShow();
+}
+function genDiagPageHide() {
+  $("viewGenDiag").classList.add("hidden");
+  genDiagPageVisible = false;
+}
 function hgLoadCurrentEpisode(token) {
   var seriesId = player.detail.seriesId;
   if (!seriesId) {
@@ -21985,6 +22333,13 @@ function cmsBoot() {
     hgDiagPageHide();
     showView("player");
     if (hgDiagReturnFs) enterFullscreen(player.orientation || "portrait");
+  });
+  /* v70：通用诊断页只从播放器进，返回键一律回播放器（进时全屏的恢复全屏），不重跑链。 */
+  var gdb = $("btnGenDiagBack");
+  if (gdb) gdb.addEventListener("click", function () {
+    genDiagPageHide();
+    showView("player");
+    if (genDiagReturnFs) enterFullscreen(player.orientation || "portrait");
   });
   var hdr = $("btnHgDiagRetry");
   if (hdr) hdr.addEventListener("click", function () {
