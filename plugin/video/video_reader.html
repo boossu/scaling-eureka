@@ -158,6 +158,23 @@ img{display:block}
 .ep-sheet-btn{border-radius:8px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.05);padding:8px 4px;font-size:12px;color:#fff}
 .ep-sheet-btn.on{border-color:#fbbf24;background:rgba(251,191,36,.2);color:#fcd34d}
 .player-hint{margin-top:8px;text-align:center;font-size:12px;color:var(--faint)}
+/* v64：红果取流诊断面板（控制台同款八步）。只在红果播放时由 JS 填内容并显示。 */
+#hgDiagPanel{margin:12px auto 0;max-width:640px;text-align:left}
+.hg-diag{background:rgba(255,255,255,.06);border:1px solid var(--border);border-radius:12px;padding:10px 12px;font-size:13px}
+.hg-diag h3{margin:0 0 6px;font-size:13px;font-weight:700}
+.hg-diag-status{float:right;font-size:12px;font-weight:400;color:var(--faint)}
+.hg-diag ol{list-style:none;margin:0;padding:0}
+.hg-diag li{display:flex;gap:8px;padding:5px 6px;border-radius:8px}
+.hg-diag li.fail{background:rgba(229,96,79,.14)}
+.hg-diag li.skip{opacity:.55}
+.hg-diag .n{flex:0 0 18px;height:18px;border-radius:50%;background:rgba(255,255,255,.14);text-align:center;line-height:18px;font-size:11px;font-weight:700}
+.hg-diag li.ok .n{background:#22c55e;color:#000}
+.hg-diag li.fail .n{background:var(--bad);color:#fff}
+.hg-diag li.run .n{background:var(--amber);color:#000}
+.hg-diag .t{font-weight:600}
+.hg-diag .d{display:block;font-size:12px;color:var(--faint);word-break:break-word}
+.hg-diag li.fail .d{color:#f0a49c}
+.hg-diag .note{margin:8px 0 0;font-size:12px;line-height:1.6;color:var(--faint)}
 #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:70; /* v30：toast 须盖在播放器浮层之上 */border-radius:9999px;background:#262c2f;color:var(--text);padding:10px 18px;font-size:14px;box-shadow:0 4px 16px rgba(0,0,0,.5);max-width:90vw}
 /* ---------- 请求日志（漫画插件 comic_reader.html 原样） ---------- */
 #log{margin-top:16px;border-radius:16px;border:1px solid var(--border);background:var(--surface);overflow:hidden;box-shadow:0 4px 16px rgba(0,0,0,.3)}
@@ -465,6 +482,7 @@ img{display:block}
       </div>
     </div>
     <p class="player-hint">点画面播 / 停 · 拖进度条快进 · 旋转按钮切横竖屏</p>
+    <div id="hgDiagPanel" class="hidden" aria-label="红果取流诊断"></div>
   </section>
   <aside id="log" aria-label="请求日志">
     <div class="lh"><h2>请求日志 <span id="logCount">0 条</span></h2><div class="btns"><button type="button" id="logToggle">收起</button><button type="button" id="logClear">清空</button></div></div>
@@ -473,7 +491,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 63;
+var PLUGIN_VERSION = 64;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -19142,7 +19160,7 @@ function hgLoadCategory(url, page, baseUrl) {
   hg.isSearch = false; hg.query = ""; hg.searchNote = "";
   hg.nav = url; hg.baseNav = baseUrl || url; hg.page = page; hg.loading = true; hg.error = "";
   hgRenderBrowse();
-  fetchText(url + (url.indexOf("?") >= 0 ? "&" : "?") + "page=" + page).then(function (text) {
+  hgFetchText(url + (url.indexOf("?") >= 0 ? "&" : "?") + "page=" + page).then(function (text) {
     var r = hgParseListPage(text);
     if (!r) throw new Error("页面数据解析失败");
     hg.cards = r.cards;
@@ -19162,8 +19180,8 @@ function hgLoadSearch(query, page) {
   hg.isSearch = true; hg.query = query; hg.page = page; hg.loading = true; hg.error = "";
   hgRenderBrowse();
   /* 搜索走站内 API（先 context 再 result，与站内搜索页实际发请求的顺序一致）。 */
-  fetchText(HG_SEARCH_CONTEXT).then(function () {
-    return fetchText(HG_SEARCH_RESULT + "&query=" + encodeURIComponent(query) + "&tab=real-drama&page=" + page);
+  hgFetchText(HG_SEARCH_CONTEXT).then(function () {
+    return hgFetchText(HG_SEARCH_RESULT + "&query=" + encodeURIComponent(query) + "&tab=real-drama&page=" + page);
   }).then(function (text) {
     var r = hgParseSearch(text);
     hg.cards = r.cards; hg.hasMore = r.hasMore; hg.loading = false; hg.error = "";
@@ -20158,8 +20176,16 @@ function hgParseDetail(htmlText) {
   }
   function getIdentity() {
     var id = loadIdentity();
-    if (id) return Promise.resolve(id);
-    return registerIdentity().then(function (nid) { saveIdentity(nid); return nid; });
+    /* v64：诊断钩子——第 ① 步（注册身份）状态进面板；钩子不存在时不影响取流。 */
+    if (id) { if (typeof hgDiagSet === "function") hgDiagSet("register", "ok", "复用已缓存身份"); return Promise.resolve(id); }
+    return registerIdentity().then(function (nid) {
+      saveIdentity(nid);
+      if (typeof hgDiagSet === "function") hgDiagSet("register", "ok", "新注册成功");
+      return nid;
+    }, function (e) {
+      if (typeof hgDiagSet === "function") hgDiagSet("register", "fail", e instanceof Error ? e.message : String(e));
+      throw e;
+    });
   }
 
   /* ---------------- 取流 ---------------- */
@@ -21138,6 +21164,10 @@ function renderQualityBtn() {
    onChunk 不会插进来）。换集/退出/重取时 hgStopStream 停会话，不留后台下载。 */
 var hgMse = null; /* 当前 MSE 会话状态（或 null） */
 function hgFeedChunk(start, end, bytes) {
+  /* v64：诊断——首个解密块到达即第 ⑦ 步（流式解密）通过。 */
+  if (typeof hgDiagStageStatus === "function" && hgDiagStageStatus("decrypt") === "run") {
+    hgDiagSet("decrypt", "ok", "首块已解密 · 流式进行中");
+  }
   var feed = player._hgFeedChunk;
   if (feed) { feed(start, end, bytes); return; }
   (player._hgPendingChunks = player._hgPendingChunks || []).push({ start: start, end: end, bytes: bytes });
@@ -21431,6 +21461,146 @@ function hgStartMse(video, session, token) {
   });
 }
 
+/* v64：红果浏览走本地 proxy（壳子原生桥）。插件页的 WebView 由
+   ComicViewerActivity 加载，它把 HikerBridge 以 "NativeFetch" 名挂在
+   JS 上（HikerRunner 的同款桥挂名是 "HikerBridge"，不在插件页）。
+   与控制台 proxyText 同款：原生层 OkHttp 去拉 hongguoduanju.com 的
+   HTML/JSON，浏览器不直连。桥不存在、抛错或返回空时回落直连 fetchText。
+   注意：桥的 fetch 只收 String 体（makeBody 不解 base64），二进制请求体
+   （video_model/register/multi_detail 的 gzip 体）走不了桥，仍走直连；
+   不要把 gzip 字节硬转 String（会坏），等壳子改动才支持二进制体。 */
+var hgLastTransport = "direct";
+function hgFetchText(url) {
+  return new Promise(function (resolve, reject) {
+    /* 延后一拍再调同步桥，让“正在加载”先画出来。 */
+    setTimeout(function () {
+      var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
+      if (nf && typeof nf.fetch === "function") {
+        try {
+          var text = nf.fetch(url, "{}");
+          if (typeof text === "string" && text.length > 0) {
+            hgLastTransport = "proxy";
+            resolve(text);
+            return;
+          }
+          /* 桥返回空：红果 SSR 页/搜索接口不会空体，空即失败，回落直连。 */
+        } catch (e) { /* 桥抛错，回落直连。 */ }
+      }
+      hgLastTransport = "direct";
+      fetchText(url).then(resolve, reject);
+    }, 0);
+  });
+}
+/* ---------------- v64：红果取流诊断面板（控制台同款八步） ----------------
+   移植自控制台 VideoPlugin.tsx 的 HgStagesPanel / runHgPipeline。点红果
+   一集即重跑整条链，每步状态摆在 #hgDiagPanel 里；失败停在哪一步并写明
+   原因，后面的步标“跳过”。取流（第 ③ 步）失败时后面没有流可解，WASM
+   回落只在已取到流、原生/MSE 播不了时才触发，没流时无从回落——这正是
+   手机上那次「video_model 空响应、没回落到 WASM」的成因。面板只做展示，
+   不改取流、签名、解密与播放逻辑。 */
+var HG_DIAG_DEFS = [
+  { id: "register", name: "① 注册身份（ttEncrypt）" },
+  { id: "vids", name: "② 全集 vid（multi_video_detail）" },
+  { id: "model", name: "③ 取流（video_model）" },
+  { id: "key", name: "④ 选清晰度 · spade_a → DEK" },
+  { id: "url", name: "⑤ 解密播址（key_seed）" },
+  { id: "moov", name: "⑥ CENC moov / 采样表" },
+  { id: "decrypt", name: "⑦ 解密（流式边下边解）" },
+  { id: "play", name: "⑧ 播放判定（原生 / WASM）" }
+];
+var hgDiagStages = [];
+var hgDiagCurrent = "";
+var hgDiagActive = false;
+function hgDiagReset() {
+  hgDiagStages = HG_DIAG_DEFS.map(function (d) { return { id: d.id, name: d.name, status: "pending", detail: "" }; });
+  hgDiagCurrent = "";
+  hgDiagActive = true;
+  hgDiagRender();
+}
+function hgDiagStageStatus(id) {
+  for (var i = 0; i < hgDiagStages.length; i++) {
+    if (hgDiagStages[i].id === id) return hgDiagStages[i].status;
+  }
+  return "";
+}
+function hgDiagFirstFailed() {
+  for (var i = 0; i < hgDiagStages.length; i++) {
+    if (hgDiagStages[i].status === "fail") return hgDiagStages[i].id;
+  }
+  return "";
+}
+function hgDiagSkipWhy(id) {
+  if (id === "model") return "取流没拿到流：没有密文可解、没有流可播。WASM 回落只在已取到流但原生/MSE 播不了时才触发，这一步失败与回落无关。";
+  if (id === "vids" || id === "register") return "前置步骤失败，后面没有可继续的输入。";
+  return "上一步失败，后面没有可继续的输入。";
+}
+function hgDiagSet(id, status, detail) {
+  if (!hgDiagActive) return;
+  for (var i = 0; i < hgDiagStages.length; i++) {
+    if (hgDiagStages[i].id === id) {
+      hgDiagStages[i].status = status;
+      hgDiagStages[i].detail = detail || "";
+      break;
+    }
+  }
+  if (status === "run") hgDiagCurrent = id;
+  hgDiagRender();
+}
+function hgDiagSkipRest(fromId, why) {
+  if (!hgDiagActive) return;
+  var order = HG_DIAG_DEFS.map(function (d) { return d.id; });
+  var at = order.indexOf(fromId);
+  for (var i = 0; i < hgDiagStages.length; i++) {
+    if (order.indexOf(hgDiagStages[i].id) > at && hgDiagStages[i].status === "pending") {
+      hgDiagStages[i].status = "skip";
+      hgDiagStages[i].detail = why;
+    }
+  }
+  hgDiagRender();
+}
+function hgDiagFail(id, err, skipWhy) {
+  if (!hgDiagActive || !id) return;
+  var msg = err instanceof Error ? err.message : String(err);
+  /* 钩子已标过 fail（如注册失败）时保留它更具体的说明，只补跳过。 */
+  if (hgDiagStageStatus(id) !== "fail") hgDiagSet(id, "fail", msg);
+  hgDiagSkipRest(id, skipWhy);
+}
+function hgDiagRender() {
+  var p = $("hgDiagPanel");
+  if (!p) return;
+  if (!hgDiagActive || !hgDiagStages.length || !(player.detail && player.detail.hongguo)) {
+    p.classList.add("hidden");
+    p.innerHTML = "";
+    return;
+  }
+  p.classList.remove("hidden");
+  var failed = null, allOk = true, running = false;
+  for (var i = 0; i < hgDiagStages.length; i++) {
+    var s = hgDiagStages[i];
+    if (s.status === "fail") failed = s;
+    if (s.status !== "ok") allOk = false;
+    if (s.status === "run") running = true;
+  }
+  var box = el("div", "hg-diag");
+  var h = el("h3", "", "取流诊断（注册 → 解密 → 播放）");
+  h.appendChild(el("span", "hg-diag-status", failed ? "卡在第 " + (hgDiagStages.indexOf(failed) + 1) + " 步" : allOk ? "八步全通" : running ? "运行中…" : ""));
+  box.appendChild(h);
+  var ol = el("ol");
+  for (var j = 0; j < hgDiagStages.length; j++) {
+    var s2 = hgDiagStages[j];
+    var li = el("li", s2.status);
+    li.appendChild(el("span", "n", s2.status === "ok" ? "✓" : s2.status === "fail" ? "✕" : String(j + 1)));
+    var tx = el("span", "");
+    tx.appendChild(el("span", "t", s2.name));
+    if (s2.detail) tx.appendChild(el("span", "d", s2.detail));
+    li.appendChild(tx);
+    ol.appendChild(li);
+  }
+  box.appendChild(ol);
+  box.appendChild(el("p", "note", "说明：WASM 回落发生在第 ⑧ 步之后——流已取到、解密完成，但原生/MSE 播不了时才切软解。第 ③ 步取流就失败（空响应/错误码）时没有流，不存在回落一说；那种情况看第 ①–③ 步。"));
+  p.innerHTML = "";
+  p.appendChild(box);
+}
 function hgLoadCurrentEpisode(token) {
   var seriesId = player.detail.seriesId;
   if (!seriesId) {
@@ -21440,17 +21610,27 @@ function hgLoadCurrentEpisode(token) {
   }
   /* v14：先停掉上一集的流式会话（不留后台下载），再取流。 */
   hgStopStream();
+  /* v64：诊断面板重跑（八步全置 pending），每步状态进面板。 */
+  hgDiagReset();
+  hgDiagSet("register", "run", "取设备身份…");
+  hgDiagSet("vids", "run", "拉全集 vid 列表…");
   player.loadState = "\u6b63\u5728\u53d6\u6d41\u2026";
   renderCenter();
   return hgGetVids(seriesId).then(function (vids) {
     if (token !== player.loadToken) return;
+    /* v64：vid 若走缓存（未调 getIdentity），第 ① 步仍为 run，补记为已就绪。 */
+    if (hgDiagStageStatus("register") === "run") hgDiagSet("register", "ok", "身份已就绪（上次注册复用）");
     var vid = vids[player.index];
     if (!vid) throw new Error("\u8fd9\u96c6\u6ca1\u6709 vid");
     player.loadState = "\u6b63\u5728\u53d6 " + hgV5.quality + "p \u64ad\u5740\u2026";
     renderCenter();
+    hgDiagSet("vids", "ok", "共 " + vids.length + " 个 vid · 本集 vid=" + vid);
+    hgDiagSet("model", "run", "签名 + 取流中…（直连：原生桥暂不支持二进制请求体）");
     return HG_V5.vmModel(vid);
   }).then(function (model) {
     if (token !== player.loadToken) return;
+    hgDiagSet("model", "ok", "已取回播放模型（直连）");
+    hgDiagSet("key", "run", "选清晰度并派生内容密钥…");
     var rows = HG_V5.videoListFromModel(model);
     var picked = HG_V5.selectQuality(rows, hgV5.quality);
     var def = picked[0], item = picked[1];
@@ -21461,15 +21641,21 @@ function hgLoadCurrentEpisode(token) {
     var keySeed = HG_V5.keySeedFromModel(model);
     /* decryptSpadeUrl 是 async（WebCrypto），key_seed 非空时须等它解完再解密；
        本集 key_seed 为空，走 Promise.resolve 直通。 */
+    /* v64：第 ⑤ 步（解密播址）。 */
+    if (keySeed && keySeed.length) hgDiagSet("url", "run", "key_seed 解密播址中…");
+    else hgDiagSet("url", "ok", "无 key_seed，地址直接使用");
     var urlP = (keySeed && keySeed.length)
       ? HG_V5.decryptSpadeUrl(url, keySeed)
       : Promise.resolve(url);
     return urlP.then(function (realUrl) {
+    if (keySeed && keySeed.length) hgDiagSet("url", "ok", "key_seed 解密得到真实地址");
     var key = HG_V5.deriveContentKey(spade);
+    hgDiagSet("key", "ok", def + "p · DEK " + key.length + " 字节");
     player.loadState = "\u6b63\u5728\u89e3\u5bc6 " + def + "p\u2026";
     renderCenter();
     /* v14 流式：openStream 先拿 moov 建采样表，init 就绪即 resolve；
        媒体块后台边下边解密边回调 onChunk，不等整集。 */
+    hgDiagSet("moov", "run", "Range 探 moov…");
     return HG_CENC.openStream(realUrl, key, {
       onProgress: function (loaded, total) {
         if (token !== player.loadToken) return;
@@ -21499,6 +21685,8 @@ function hgLoadCurrentEpisode(token) {
     }).then(function (session) {
       if (token !== player.loadToken) { try { session.stop(); } catch (e) {} return; }
       if (session.error) throw session.error;
+      hgDiagSet("moov", "ok", "总长 " + (session.total / 1048576).toFixed(1) + " MB · moov " + (session.moovSize / 1024).toFixed(0) + " KB · 样本 " + session.sampleCount + " 个");
+      hgDiagSet("decrypt", "run", "流式解密中…");
       player._hgSession = session;
       player._hgPendingChunks = [];
       player._hgReplayChunks = [];
@@ -21517,16 +21705,19 @@ function hgLoadCurrentEpisode(token) {
       return mseP.then(function (r) {
         if (token !== player.loadToken) return;
         if (r && r.ok) {
+          hgDiagSet("play", "ok", "原生播放（MSE 直通" + (r.codec ? " · " + r.codec : "") + "）");
           player.duration = r.duration || player.duration;
           setMode("native");
           return;
         }
         /* MSE 不走 → WASM 回落（流式喂样）。 */
+        hgDiagSet("play", "run", "MSE 不走，切 WASM 回落…");
         setMode("fallback");
         var fb = getFallbackPlayer();
         if (!fb) throw new Error("\u56de\u843d\u64ad\u653e\u5668\u4e0d\u53ef\u7528");
         return fb.loadStream(session, token).then(function (info) {
           if (token !== player.loadToken || !info) return;
+          hgDiagSet("play", "ok", "WASM 软解（MSE 不支持/失败，自动回落）");
           player.duration = info.duration;
           return fb.play().then(function () {
             if (token === player.loadToken) setPlaying(true);
@@ -21543,7 +21734,19 @@ function hgLoadCurrentEpisode(token) {
       hgLoadCurrentEpisode(token);
       return;
     }
-    player.playError = "\u7ea2\u679c\u53d6\u6d41\u5931\u8d25\uff1a" + (e instanceof Error ? e.message : String(e));
+    /* v64：失败步 = 钩子已标 fail 的第一步，否则为当前进行中的步。取流
+       （第 ③ 步）失败时写明：没取到流就没有可解密、可播放的东西，WASM
+       回落只在已取到流但原生/MSE 播不了时才触发。 */
+    var _hgMsg = e instanceof Error ? e.message : String(e);
+    var _hgFailStep = hgDiagFirstFailed() || hgDiagCurrent || "model";
+    /* v64：第 ③ 步失败时在面板里也标注传输方式（直连）。 */
+    var _hgFailErr = (_hgFailStep === "model") ? new Error(_hgMsg + "（直连）") : e;
+    hgDiagFail(_hgFailStep, _hgFailErr, hgDiagSkipWhy(_hgFailStep));
+    if (_hgFailStep === "model") {
+      player.playError = "红果取流失败：" + _hgMsg + "。没取到流就没有可解密、可播放的东西；WASM 回落只在已取到流但原生播不了时才触发。";
+    } else {
+      player.playError = "红果取流失败：" + _hgMsg;
+    }
     renderCenter();
   });
 }
@@ -21553,7 +21756,7 @@ function hgOpenDetail(card) {
   currentDetail = { title: card.title, cover: card.cover, intro: card.desc, episodes: [], hongguo: true, seriesId: card.ref, freeCount: 0 };
   renderDetail();
   showView("detail");
-  fetchText(HG_SITE + "/detail?series_id=" + encodeURIComponent(card.ref)).then(function (text) {
+  hgFetchText(HG_SITE + "/detail?series_id=" + encodeURIComponent(card.ref)).then(function (text) {
     var d = hgParseDetail(text);
     if (!d) throw new Error("详情解析失败");
     var total = typeof d.episode_cnt === "number" ? d.episode_cnt : 0;
