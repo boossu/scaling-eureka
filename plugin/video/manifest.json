@@ -1,6 +1,6 @@
 {
   "reader": {
-    "sha256": "13a2ac9c8d15747e81fb1f1a035ba59ddf9ec8d65dcd744431f828f7067397d7",
+    "sha256": "5c3b60e948b2803a34bb50f8a4c16fd75790b6db2ee8fd5a27acd58eb1ee28b3",
     "url": "https://raw.githubusercontent.com/boossu/scaling-eureka/main/plugin/video/video_reader.html"
   },
   "rules": [
@@ -24,5 +24,5 @@
     }
   ],
   "updated": "2026-11-29",
-  "version": 64
+  "version": 65
 }

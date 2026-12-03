@@ -159,7 +159,15 @@ img{display:block}
 .ep-sheet-btn.on{border-color:#fbbf24;background:rgba(251,191,36,.2);color:#fcd34d}
 .player-hint{margin-top:8px;text-align:center;font-size:12px;color:var(--faint)}
 /* v64：红果取流诊断面板（控制台同款八步）。只在红果播放时由 JS 填内容并显示。 */
-#hgDiagPanel{margin:12px auto 0;max-width:640px;text-align:left}
+#hgDiagPagePanel{margin-top:12px;text-align:left}
+.hg-diag-page{padding-top:16px}
+.hg-diag-head{display:flex;align-items:center;gap:10px;border:1px solid var(--border);border-radius:16px;background:var(--surface);padding:12px;box-shadow:0 4px 16px rgba(0,0,0,.3)}
+.hg-diag-badge{flex:0 0 36px;height:36px;border-radius:12px;background:#c2255c;color:#fff;font-size:18px;font-weight:700;display:flex;align-items:center;justify-content:center}
+.hg-diag-titles{min-width:0}
+.hg-diag-title{display:block;font-size:14px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hg-diag-sub{display:block;font-size:12px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hg-diag-back{padding-top:12px}
+.hg-diag-retry{margin-top:12px}
 .hg-diag{background:rgba(255,255,255,.06);border:1px solid var(--border);border-radius:12px;padding:10px 12px;font-size:13px}
 .hg-diag h3{margin:0 0 6px;font-size:13px;font-weight:700}
 .hg-diag-status{float:right;font-size:12px;font-weight:400;color:var(--faint)}
@@ -437,6 +445,20 @@ img{display:block}
   </section>
 
   <!-- 播放器 -->
+  <section id="viewHgDiag" class="hidden" aria-label="红果取流诊断">
+    <div class="hg-diag-page">
+      <div class="hg-diag-head">
+        <span class="hg-diag-badge" aria-hidden>红</span>
+        <span class="hg-diag-titles">
+          <span class="hg-diag-title">红果短剧 · 取流诊断</span>
+          <span class="hg-diag-sub">hongguoduanju.com · 点集跑 注册→取流→解密→播放 八步</span>
+        </span>
+      </div>
+      <div class="hg-diag-back"><button type="button" class="back-btn" id="btnHgDiagBack">‹ 返回选集</button></div>
+      <div id="hgDiagPagePanel" aria-label="红果取流诊断步骤"></div>
+      <div id="hgDiagRetryWrap" class="hidden hg-diag-retry"><button type="button" class="pill-btn" id="btnHgDiagRetry">再试一次</button></div>
+    </div>
+  </section>
   <section id="viewPlayer" class="hidden">
     <div style="padding-top:16px" class="player-head">
       <button type="button" class="back-btn" id="btnBackPlayerTop">‹ 返回详情</button>
@@ -482,7 +504,6 @@ img{display:block}
       </div>
     </div>
     <p class="player-hint">点画面播 / 停 · 拖进度条快进 · 旋转按钮切横竖屏</p>
-    <div id="hgDiagPanel" class="hidden" aria-label="红果取流诊断"></div>
   </section>
   <aside id="log" aria-label="请求日志">
     <div class="lh"><h2>请求日志 <span id="logCount">0 条</span></h2><div class="btns"><button type="button" id="logToggle">收起</button><button type="button" id="logClear">清空</button></div></div>
@@ -491,7 +512,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 64;
+var PLUGIN_VERSION = 65;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -15025,6 +15046,9 @@ function loadSearch(query) {
 }
 
 function showView(name) {
+  /* v65：切视图时诊断页一律收起（只留一个诊断面；进播放器走 hgDiagToPlayer）。 */
+  var _hgD = $("viewHgDiag"); if (_hgD) _hgD.classList.add("hidden");
+  hgDiagPageVisible = false;
   /* v30：播放器是详情页上的浮层，不再另起一页——showView("player") 只掀开
      浮层，不隐藏详情页（详情页留在底下，关浮层即回来）；其它视图照旧
      切换并停播。 */
@@ -15702,9 +15726,15 @@ function playEpisode(index, opts) {
   setAudioStatus("unknown");
   setOrientation(o);
   $("epSheet").classList.add("hidden");
-  showView("player");
-  /* 点集数 = 立即播 + 全屏（手势窗口内先把全屏要下来）。换集不掉出全屏。 */
-  if (!opts || !opts.noFullscreen) enterFullscreen(o); /* v34：详情页自动播也进全屏（v30 的 noFullscreen 跳过已取消）；方向按视频宽高比 */
+  /* v65：红果先到播放前诊断页跑链，八步全通才进播放器；其它源照旧立即进播放器。 */
+  if (detail && detail.hongguo) {
+    hgDiagPageShow();
+    hgDiagReset();
+  } else {
+    showView("player");
+    /* 点集数 = 立即播 + 全屏（手势窗口内先把全屏要下来）。换集不掉出全屏。 */
+    if (!opts || !opts.noFullscreen) enterFullscreen(o); /* v34：详情页自动播也进全屏（v30 的 noFullscreen 跳过已取消）；方向按视频宽高比 */
+  }
   player.fbEvents = {
     onState: function (s, detailMsg) {
       if (token !== player.loadToken) return;
@@ -20177,10 +20207,10 @@ function hgParseDetail(htmlText) {
   function getIdentity() {
     var id = loadIdentity();
     /* v64：诊断钩子——第 ① 步（注册身份）状态进面板；钩子不存在时不影响取流。 */
-    if (id) { if (typeof hgDiagSet === "function") hgDiagSet("register", "ok", "复用已缓存身份"); return Promise.resolve(id); }
+    if (id) { if (typeof hgDiagSet === "function") hgDiagSet("register", "ok", "复用已缓存身份 · device_id " + String(id.device_id).slice(0, 6) + "… · iid " + String(id.iid).slice(0, 6) + "…"); return Promise.resolve(id); }
     return registerIdentity().then(function (nid) {
       saveIdentity(nid);
-      if (typeof hgDiagSet === "function") hgDiagSet("register", "ok", "新注册成功");
+      if (typeof hgDiagSet === "function") hgDiagSet("register", "ok", "新注册成功 · device_id " + String(nid.device_id).slice(0, 6) + "… · iid " + String(nid.iid).slice(0, 6) + "…");
       return nid;
     }, function (e) {
       if (typeof hgDiagSet === "function") hgDiagSet("register", "fail", e instanceof Error ? e.message : String(e));
@@ -21493,7 +21523,7 @@ function hgFetchText(url) {
 }
 /* ---------------- v64：红果取流诊断面板（控制台同款八步） ----------------
    移植自控制台 VideoPlugin.tsx 的 HgStagesPanel / runHgPipeline。点红果
-   一集即重跑整条链，每步状态摆在 #hgDiagPanel 里；失败停在哪一步并写明
+   一集即重跑整条链，每步状态摆在播放前诊断页（#viewHgDiag）里；失败停在哪一步并写明
    原因，后面的步标“跳过”。取流（第 ③ 步）失败时后面没有流可解，WASM
    回落只在已取到流、原生/MSE 播不了时才触发，没流时无从回落——这正是
    手机上那次「video_model 空响应、没回落到 WASM」的成因。面板只做展示，
@@ -21545,6 +21575,8 @@ function hgDiagSet(id, status, detail) {
   }
   if (status === "run") hgDiagCurrent = id;
   hgDiagRender();
+  /* v65：第 ⑧ 步（播放判定）通过 = 流已就绪，进播放器。 */
+  if (id === "play" && status === "ok") hgDiagToPlayer();
 }
 function hgDiagSkipRest(fromId, why) {
   if (!hgDiagActive) return;
@@ -21566,11 +21598,12 @@ function hgDiagFail(id, err, skipWhy) {
   hgDiagSkipRest(id, skipWhy);
 }
 function hgDiagRender() {
-  var p = $("hgDiagPanel");
+  var p = $("hgDiagPagePanel");
   if (!p) return;
   if (!hgDiagActive || !hgDiagStages.length || !(player.detail && player.detail.hongguo)) {
-    p.classList.add("hidden");
     p.innerHTML = "";
+    var rw0 = $("hgDiagRetryWrap");
+    if (rw0) rw0.classList.add("hidden");
     return;
   }
   p.classList.remove("hidden");
@@ -21597,9 +21630,33 @@ function hgDiagRender() {
     ol.appendChild(li);
   }
   box.appendChild(ol);
-  box.appendChild(el("p", "note", "说明：WASM 回落发生在第 ⑧ 步之后——流已取到、解密完成，但原生/MSE 播不了时才切软解。第 ③ 步取流就失败（空响应/错误码）时没有流，不存在回落一说；那种情况看第 ①–③ 步。"));
+  box.appendChild(el("p", "note", "说明：WASM 回落发生在第 ⑧ 步之后——流已取到、解密完成，但原生/MSE 播不了时才切软解。第 ③ 步取流就失败（空响应/错误码）时没有流，不存在回落一说；那种情况看第 ①–③ 步与请求日志里的 HTTP 状态。"));
   p.innerHTML = "";
   p.appendChild(box);
+  var rw = $("hgDiagRetryWrap");
+  if (rw) rw.classList.toggle("hidden", !failed);
+}
+/* v65：播放前诊断页（控制台同款整页）。点红果一集先到这里跑链，八步全通
+   才进播放器；失败留在本页。播放器里的旧面板已撤，只留这一个诊断面。 */
+var hgDiagPageVisible = false;
+function hgDiagPageShow() {
+  if (isFs()) exitFullscreen();
+  $("viewBrowse").classList.add("hidden");
+  $("viewDetail").classList.add("hidden");
+  $("viewPlayer").classList.add("hidden");
+  $("viewHgDiag").classList.remove("hidden");
+  hgDiagPageVisible = true;
+  window.scrollTo(0, 0);
+}
+function hgDiagPageHide() {
+  $("viewHgDiag").classList.add("hidden");
+  hgDiagPageVisible = false;
+}
+function hgDiagToPlayer() {
+  if (!hgDiagPageVisible) return;
+  hgDiagPageHide();
+  showView("player");
+  enterFullscreen(player.orientation || "portrait");
 }
 function hgLoadCurrentEpisode(token) {
   var seriesId = player.detail.seriesId;
@@ -21788,6 +21845,16 @@ function cmsBoot() {
   if (tabKw) tabKw.addEventListener("click", kwShowTab);
   var tabHg = $("tabHg");
   if (tabHg) tabHg.addEventListener("click", hgShowTab);
+  /* v65：播放前诊断页——返回选集 / 再试一次（重跑整条链）。 */
+  var hdb = $("btnHgDiagBack");
+  if (hdb) hdb.addEventListener("click", function () { showView("detail"); });
+  var hdr = $("btnHgDiagRetry");
+  if (hdr) hdr.addEventListener("click", function () {
+    player.playError = "";
+    player.hgRetried = false;
+    player.loadToken++;
+    loadCurrentEpisode();
+  });
   var hr = $("btnHgRetry");
   if (hr) hr.addEventListener("click", function () { if (hg.isSearch) hgLoadSearch(hg.query, hg.page); else if (hg.nav) hgLoadCategory(hg.nav, hg.page, hg.baseNav); });
   var hp = $("btnHgPrev");
