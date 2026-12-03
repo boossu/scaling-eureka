@@ -484,6 +484,7 @@ img{display:block}
           <button type="button" class="pill-btn" id="btnPrevEp">‹ 上一集</button>
           <button type="button" class="pill-btn" id="btnNextEp">下一集 ›</button>
           <button type="button" class="pill-btn" id="btnEpisodes">选集</button>
+          <button type="button" class="pill-btn hidden" id="btnHgDiag">诊断</button>
           <span class="spacer"></span>
           <button type="button" class="pill-btn" id="btnRate">1x</button>
           <button type="button" class="pill-btn hidden" id="btnQuality">720p</button>
@@ -512,7 +513,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 66;
+var PLUGIN_VERSION = 67;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -15153,7 +15154,7 @@ function playerEls() {
     seekBar: $("seekBar"), seekFill: $("seekFill"), seekDot: $("seekDot"),
     timeLabel: $("timeLabel"), countLabel: $("countLabel"),
     playBtn: $("btnPlay"), prevBtn: $("btnPrevEp"), nextBtn: $("btnNextEp"),
-    epBtn: $("btnEpisodes"), rateBtn: $("btnRate"), qualityBtn: $("btnQuality"), rotBtn: $("btnRotate"), fillBtn: $("btnFill"),
+    epBtn: $("btnEpisodes"), diagBtn: $("btnHgDiag"), rateBtn: $("btnRate"), qualityBtn: $("btnQuality"), rotBtn: $("btnRotate"), fillBtn: $("btnFill"),
     fsBtn: $("btnFullscreen"), volBtn: $("btnVol"), volRange: $("volRange"),
     orientLabel: $("orientLabel"), sheet: $("epSheet"), sheetGrid: $("epSheetGrid")
   };
@@ -15469,6 +15470,7 @@ function renderBottom() {
   E.nextBtn.disabled = player.index >= player.detail.episodes.length - 1;
   E.rateBtn.textContent = player.rate + "x";
   renderQualityBtn();
+  renderHgDiagBtn();
   E.volBtn.textContent = player.muted ? "静音" : "音量";
   E.volRange.value = String(player.muted ? 0 : player.volume);
   E.topTitle.textContent = "第 " + player.detail.episodes[player.index].num + " 集";
@@ -16025,6 +16027,7 @@ function bindPlayer() {
   E.prevBtn.addEventListener("click", function () { if (player.index > 0) playEpisode(player.index - 1); });
   E.nextBtn.addEventListener("click", function () { if (player.index < player.detail.episodes.length - 1) playEpisode(player.index + 1); });
   E.epBtn.addEventListener("click", function () { E.sheet.classList.toggle("hidden"); });
+  E.diagBtn.addEventListener("click", function () { if (player.detail && player.detail.hongguo) hgDiagPageShowFromPlayer(); });
   $("btnEpSheetClose").addEventListener("click", function () { E.sheet.classList.add("hidden"); });
   E.rateBtn.addEventListener("click", cycleRate);
   E.qualityBtn.addEventListener("click", function () {
@@ -21228,6 +21231,12 @@ function renderQualityBtn() {
   /* v13：播放器里不再切分辨率（线路在详情页选），画质按钮一律隐藏。 */
   b.classList.add("hidden");
 }
+function renderHgDiagBtn() {
+  var b = $("btnHgDiag");
+  if (!b) return;
+  /* v67：诊断入口只在红果播放器里出现，点开即看本集八步状态（不重跑链）。 */
+  b.classList.toggle("hidden", !(player.detail && player.detail.hongguo));
+}
 /* ---------------- 红果 v14 流式（边播边加载） ----------------
    会话（HG_CENC.openStream）边下边解密边回调 onChunk；块路由：
    player._hgFeedChunk 是当前消费者（MSE 或回落），未设置时块先进
@@ -21687,6 +21696,8 @@ function hgDiagRender() {
 /* v65：播放前诊断页（控制台同款整页）。点红果一集先到这里跑链，八步全通
    才进播放器；失败留在本页。播放器里的旧面板已撤，只留这一个诊断面。 */
 var hgDiagPageVisible = false;
+var hgDiagReturnTo = "detail"; /* v67：诊断页从哪来——"detail"（播放前）或"player"（播放器里点诊断）；返回键按它走 */
+var hgDiagReturnFs = false; /* v67：从播放器进诊断页时播放器是否在全屏，返回时恢复 */
 function hgDiagPageShow() {
   if (isFs()) exitFullscreen();
   $("viewBrowse").classList.add("hidden");
@@ -21694,7 +21705,16 @@ function hgDiagPageShow() {
   $("viewPlayer").classList.add("hidden");
   $("viewHgDiag").classList.remove("hidden");
   hgDiagPageVisible = true;
+  hgDiagReturnTo = "detail";
+  var _hdb = $("btnHgDiagBack"); if (_hdb) _hdb.textContent = "‹ 返回选集";
   window.scrollTo(0, 0);
+}
+/* v67：播放器里点「诊断」进诊断页——只展示本集已跑完的八步状态，不重跑链；返回回播放器。 */
+function hgDiagPageShowFromPlayer() {
+  hgDiagReturnFs = isFs();
+  hgDiagPageShow();
+  hgDiagReturnTo = "player";
+  var _hdb = $("btnHgDiagBack"); if (_hdb) _hdb.textContent = "‹ 返回播放器";
 }
 function hgDiagPageHide() {
   $("viewHgDiag").classList.add("hidden");
@@ -21895,7 +21915,16 @@ function cmsBoot() {
   if (tabHg) tabHg.addEventListener("click", hgShowTab);
   /* v65：播放前诊断页——返回选集 / 再试一次（重跑整条链）。 */
   var hdb = $("btnHgDiagBack");
-  if (hdb) hdb.addEventListener("click", function () { showView("detail"); });
+  if (hdb) hdb.addEventListener("click", function () {
+    /* v67：从播放器进来的回播放器（进时全屏的恢复全屏），播放前流程的回详情页。 */
+    if (hgDiagReturnTo === "player") {
+      hgDiagPageHide();
+      showView("player");
+      if (hgDiagReturnFs) enterFullscreen(player.orientation || "portrait");
+    } else {
+      showView("detail");
+    }
+  });
   var hdr = $("btnHgDiagRetry");
   if (hdr) hdr.addEventListener("click", function () {
     player.playError = "";
