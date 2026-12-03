@@ -238,6 +238,7 @@ img{display:block}
       <button type="button" class="src-tab" id="tabCms">CMS采集</button>
       <button type="button" class="src-tab" id="tabKw">酷短剧</button>
       <button type="button" class="src-tab" id="tabHg">红果短剧</button>
+      <button type="button" class="src-tab" id="tabZs">醉色✈️</button>
     </div>
     <!-- v19：导入/粘贴从 hub 挪到浏览页（照漫画插件把导入/粘贴放浏览页的做法；
          hub 里只留插件列表）。导入的规则存在本机（IndexedDB），刷新还在。 -->
@@ -349,6 +350,41 @@ img{display:block}
         <button type="button" id="btnHgPrev">‹ 上一页</button>
         <span id="hgPageLabel">第 1 页</span>
         <button type="button" id="btnHgNext">下一页 ›</button>
+      </div>
+    </section>
+    </div>
+
+    <!-- 醉色✈️（R，group #️⃣18+）：分类 + 地区 + 搜索 + 详情 + 点播（v74 内置源，桥取数） -->
+    <div id="zsBrowse" class="hidden">
+    <div id="zsRules"><div class="rule-row">
+      <button type="button" class="rule-card" id="zsRuleCard">
+        <span class="rule-badge">醉</span>
+        <span class="rule-meta">
+          <span class="rule-title">醉色✈️</span>
+          <span class="rule-author">R · 发布页定最新域名</span>
+          <span class="rule-file">___35_44ya.json · v20240115</span>
+        </span>
+      </button>
+    </div></div>
+    <div class="chips" id="zsChips" role="group" aria-label="分类"></div>
+    <div class="chips sub" id="zsAreaChips" role="group" aria-label="地区"></div>
+    <form class="search-row" id="zsSearchForm">
+      <input class="search-in" id="zsSearchInput" placeholder="输入片名，如：少妇" aria-label="搜索醉色">
+      <button class="search-btn" type="submit">搜索</button>
+    </form>
+    <section class="sec" aria-label="视频列表">
+      <p id="zsLoading" class="list-msg hidden">正在取剧…</p>
+      <div id="zsErr" class="err-box hidden">
+        <p class="err-text"></p>
+        <button type="button" class="retry-btn" id="btnZsRetry">重试</button>
+      </div>
+      <p id="zsEmpty" class="list-msg hidden">没有找到片。</p>
+      <p id="zsCountLine" class="count"></p>
+      <div class="v-list" id="zsCardList"></div>
+      <div class="pager hidden" id="zsPager">
+        <button type="button" id="btnZsPrev">‹ 上一页</button>
+        <span id="zsPageLabel">第 1 页</span>
+        <button type="button" id="btnZsNext">下一页 ›</button>
       </div>
     </section>
     </div>
@@ -528,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 73;
+var PLUGIN_VERSION = 74;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -16995,6 +17031,8 @@ function loadCurrentEpisode() {
       genDiagSet("login", "ok", "CMS 无需登录 · 源已选");
     } else if (player.detail.kuwo) {
       genDiagSet("login", "skip", "酷短剧无需登录");
+    } else if (player.detail.zuise) {
+      genDiagSet("login", "ok", "醉色免登录 · 入门 Cookie 由原生桥维护");
     } else if (player.detail.generic) {
       genDiagSet("login", "skip", "通用源无需登录");
     } else if (typeof headersCache !== "undefined" && headersCache) {
@@ -17010,6 +17048,7 @@ function loadCurrentEpisode() {
   }
   if (player.detail && player.detail.cms) { return cmsLoadCurrentEpisode(token); }
   if (player.detail && player.detail.kuwo) { return kwLoadCurrentEpisode(token); }
+  if (player.detail && player.detail.zuise) { return zsLoadCurrentEpisode(token); }
   if (player.detail && player.detail.hongguo) { return hgLoadCurrentEpisode(token); }
   if (player.detail && player.detail.generic) { return genLoadCurrentEpisode(token); }
   var ep = player.detail.episodes[player.index];
@@ -17837,7 +17876,8 @@ var SOURCES = [
   { id: "xy", kind: "builtin", title: "星芽短剧", author: "秋秋", site: "app.whjzjx.cn", file: "xingya.json", badge: "星", tab: "tabXy", section: "xyBrowse" },
   { id: "cms", kind: "builtin", title: "CMS采集", author: "资源网采集", site: "CMS", file: "ZYWCJ.txt · 59 源", badge: "采", tab: "tabCms", sections: { registry: "cmsRegistrySec", source: "cmsSourceSec" } },
   { id: "kuwo", kind: "builtin", title: "酷短剧", author: "Thomas喲", site: "wapi.kuwo.cn", file: "kuwo.json", badge: "酷", tab: "tabKw", section: "kwBrowse" },
-  { id: "hongguo", kind: "builtin", title: "红果短剧", author: "WorkBuddy", site: "hongguoduanju.com", file: "hongguo.json · v14 流式播放（720p/1080p）", badge: "红", tab: "tabHg", section: "hgBrowse" }
+  { id: "hongguo", kind: "builtin", title: "红果短剧", author: "WorkBuddy", site: "hongguoduanju.com", file: "hongguo.json · v14 流式播放（720p/1080p）", badge: "红", tab: "tabHg", section: "hgBrowse" },
+  { id: "zs", kind: "builtin", title: "醉色✈️", author: "R", site: "发布页定最新域名", file: "___35_44ya.json · v20240115", badge: "醉", tab: "tabZs", section: "zsBrowse" }
 ];
 function findSource(id) {
   for (var i = 0; i < SOURCES.length; i++) if (SOURCES[i].id === id) return SOURCES[i];
@@ -17863,7 +17903,7 @@ function cmsShowView(name) {
     var tab = s.tab && $(s.tab);
     if (tab) tab.classList.toggle("on", s.id === activeId);
   }
-  ["xyBrowse", "kwBrowse", "hgBrowse", "cmsRegistrySec", "cmsSourceSec", "genBrowse"].forEach(function (id) {
+  ["xyBrowse", "kwBrowse", "hgBrowse", "zsBrowse", "cmsRegistrySec", "cmsSourceSec", "genBrowse"].forEach(function (id) {
     var e = $(id); if (e) e.classList.add("hidden");
   });
   /* 用户 2026-11-28 定：CMS 界面里星芽的东西直接去掉。#rules（星芽卡片）
@@ -20402,6 +20442,384 @@ function kwLoadCurrentEpisode(token) {
     player.playError = "取播址失败：" + (e instanceof Error ? e.message : String(e));
     renderCenter();
   });
+}
+
+/* ---------------- v74：醉色✈️（R，group #️⃣18+，规则 ___35_44ya.json v20240115） ----------------
+   控制台 zuiseEngine.ts 的同步版（控制台为准）：规则原文逐行搬，不跑规则 JS。
+   - preRule：拉发布页 https://helpfindgoodsite.com/，pdfa("ul&&li:has(a)") 取每条 li
+     第一个 a 的 href，逐个试——第一个能出真列表的域名就是本会话 host（控制台同款，
+     不随机、可复现）；发布页拉不到回落 https://zuise.co/（规则 getItem('link') 默认值）。
+     host 存 localStorage（zsHost，24h 内复用；列表失败时清掉重解）。
+   - 列表：GET {host}/list-read-id-{fyAll}-p-{fypage}，pdfa('.ff-vodlist&&li') 取卡：
+     a&&title、.pic-text&&Text（时长）、a&&data-original（封面）、a&&href（详情相对地址
+     按 host 补绝对）。分类（19/20/26/25）与地区（23/22/21/24）共用同一个 fyAll 槽。
+     空 id 站方回系统提示页，默认进第一个分类（国产精品 19）。
+   - 搜索：GET {host}/vod-tags-name-{关键词}-p-{fypage}，卡片解析同列表。
+   - 点播：卡片 url 挂 lazyRule——取详情页原文，正则 /var cms_player=(.*?)</ 取 JSON，
+     JSON.parse 后取 url 再 unescape，就是直链（cdn2020.com 上的 m3u8，明文、无加密）。
+     规则没有分集概念：点卡 = 取详情页 → 一条「播放」即该直链，点它走通用八步 + WASM。
+   - 门：站方对没带入门 Cookie 的请求一律回 2468 字节门页（标题「走进X时代」），同时下发
+     Set-Cookie: ff_entry=…；带上 Cookie 再请求同一地址才回真页面。页内直连修不了门：
+     醉色站不发 ACAO（2026-11-30 minimal 探针：6 路全 CORS 拦），直连恒失败；所以取数
+     一律走壳子 NativeFetch 桥（OkHttp CookieJar，v485 已修 Cookie 带上问题），门页
+     命中时再取一次——桥的罐里已有 ff_entry，第二次即回真页面。Referer 是另一条进门路，
+     控制台走 Cookie 这条（二选一，规则原文如此），插件同款。
+   - 封面是 <img> 直挂，不走 fetch，不受 CORS 限。 */
+
+var ZS_FABU_URL = "https://helpfindgoodsite.com/";
+var ZS_FALLBACK_HOST = "https://zuise.co";
+var ZS_HOST_CACHE_KEY = "zsHost";
+var ZS_HOST_TTL_MS = 24 * 60 * 60 * 1000;
+
+/* 规则原样：分类 class_name / class_url 各 4 项、地区 area_name / area_url 各 4 项，以 & 分隔、按位配对。
+   规则原文分类名带零宽空格（偷拍、伦理、无码…），展示时去掉，名字本身不动（控制台同款）。 */
+var ZS_CLASS_CATS = [
+  { k: "19", n: "国产精品" }, { k: "20", n: "偷拍自拍" },
+  { k: "26", n: "欧美成人" }, { k: "25", n: "成人伦理" }
+];
+var ZS_AREA_CATS = [
+  { k: "23", n: "中文无码" }, { k: "22", n: "中文字幕" },
+  { k: "21", n: "亚洲情色" }, { k: "24", n: "卡通动漫" }
+];
+
+var zs = { host: "", hosts: [], classCats: ZS_CLASS_CATS.slice(), areaCats: ZS_AREA_CATS.slice(),
+  nav: "19", navKind: "class", page: 1, cards: [], hasMore: false,
+  loading: false, error: "", entered: false, isSearch: false, query: "",
+  hostResolving: false, hostPromise: null };
+
+/* v64 红果 hgFetchText 同款：桥先行（OkHttp，无 CORS、带 CookieJar），桥不行回落直连。
+   醉色站不发 ACAO，直连恒被 CORS 拦——桥是正路，直连只是兜底。 */
+var zsLastTransport = "direct";
+function zsFetchText(url) {
+  return new Promise(function (resolve, reject) {
+    setTimeout(function () {
+      var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
+      if (nf && typeof nf.fetch === "function") {
+        try {
+          var text = nf.fetch(url, "{}");
+          if (typeof text === "string" && text.length > 0) {
+            zsLastTransport = "bridge";
+            resolve(text);
+            return;
+          }
+        } catch (e) { /* 桥抛错，回落直连。 */ }
+      }
+      zsLastTransport = "direct";
+      fetchText(url).then(resolve, reject);
+    }, 0);
+  });
+}
+
+/** 门页判别：标题「走进X时代」是门页独有标记（控制台 zsIsGate 同款）。 */
+function zsIsGate(html) { return String(html || "").indexOf("走进X时代") >= 0; }
+
+/* 取一页：门页命中时再取一次（桥的 CookieJar 在第一次响应里已拿到 ff_entry，
+   第二次即回真页面）；两次都是门页就如实返回门页，调用方按“无列表”报，不静默。 */
+function zsFetchPage(url) {
+  return zsFetchText(url).then(function (html) {
+    if (zsIsGate(html)) return zsFetchText(url);
+    return html;
+  });
+}
+
+function zsLoadCachedHost() {
+  try {
+    var raw = window.localStorage.getItem(ZS_HOST_CACHE_KEY);
+    if (!raw) return "";
+    var o = JSON.parse(raw);
+    if (!o || typeof o.host !== "string" || !o.host) return "";
+    if (typeof o.ts === "number" && Date.now() - o.ts > ZS_HOST_TTL_MS) return "";
+    return o.host;
+  } catch (e) { return ""; }
+}
+function zsSaveHost(host) {
+  try { window.localStorage.setItem(ZS_HOST_CACHE_KEY, JSON.stringify({ host: host, ts: Date.now() })); } catch (e) {}
+}
+function zsClearHost() {
+  try { window.localStorage.removeItem(ZS_HOST_CACHE_KEY); } catch (e) {}
+}
+
+/* preRule 同款：发布页 ul li a 的 href，去重保序，只留 http(s) 绝对地址，去尾斜杠。 */
+function zsParseFabuHosts(html) {
+  var doc = new DOMParser().parseFromString(String(html || ""), "text/html");
+  var out = [];
+  var items = doc.querySelectorAll("ul li");
+  for (var i = 0; i < items.length; i++) {
+    var a = items[i].querySelector("a");
+    var href = a ? (a.getAttribute("href") || "").trim() : "";
+    if (!/^https?:\/\//i.test(href)) continue;
+    var norm = href;
+    try { var u = new URL(href); norm = u.protocol + "//" + u.host; } catch (e) { continue; }
+    if (out.indexOf(norm) < 0) out.push(norm);
+  }
+  return out;
+}
+
+/* 逐个试 host：取默认分类第 1 页，出真列表（.ff-vodlist 有卡）即定为本会话 host。
+   发布页拉不到时只剩回落域名；全试完都不出列表即报错，不进空列表。 */
+function zsResolveHost() {
+  if (zs.host) return Promise.resolve(zs.host);
+  if (zs.hostResolving) return zs.hostPromise;
+  var cached = zsLoadCachedHost();
+  var hostsP = zsFetchText(ZS_FABU_URL).then(function (html) {
+    var hosts = zsParseFabuHosts(html);
+    if (cached && hosts.indexOf(cached) < 0) hosts.unshift(cached);
+    if (hosts.indexOf(ZS_FALLBACK_HOST) < 0) hosts.push(ZS_FALLBACK_HOST);
+    return hosts;
+  }).catch(function () {
+    var hosts = [];
+    if (cached) hosts.push(cached);
+    hosts.push(ZS_FALLBACK_HOST);
+    return hosts;
+  });
+  zs.hostResolving = true;
+  zs.hostPromise = hostsP.then(function (hosts) {
+    zs.hosts = hosts;
+    var chain = Promise.reject(new Error("no-host"));
+    hosts.forEach(function (h) {
+      chain = chain.catch(function () {
+        return zsFetchPage(zsListUrl(h, ZS_CLASS_CATS[0].k, 1)).then(function (html) {
+          var r = zsParseList(html, h, 1);
+          if (!r || !r.cards.length) throw new Error("该域名不出列表");
+          zs.host = h;
+          zsSaveHost(h);
+          return h;
+        });
+      });
+    });
+    return chain.catch(function () { throw new Error("发布页域名都拉不到列表（" + hosts.join("、") + "），站方可能换了发布页或出口被拦"); });
+  }).then(function (h) { zs.hostResolving = false; return h; }, function (e) { zs.hostResolving = false; throw e; });
+  return zs.hostPromise;
+}
+
+/* 规则 url：hiker://empty##/list-read-id-fyAll-p-fypage，host 替换 hiker://empty##，
+   fyAll 换选中的分类/地区 id，fypage 换页码。 */
+function zsListUrl(host, id, page) { return host + "/list-read-id-" + id + "-p-" + page; }
+
+/* 规则 search_url：hiker://empty##/vod-tags-name-**-p-fypage，** 换关键词（路径段，编码后拼）。 */
+function zsSearchUrl(host, word, page) { return host + "/vod-tags-name-" + encodeURIComponent(word) + "-p-" + page; }
+
+/* pdfa(html, '.ff-vodlist&&li') 同款：a&&title、.pic-text&&Text、a&&data-original、a&&href（按 host 补绝对）。
+   分页：列表/搜索页都带 -p-{n} 的分页链接，页面里有下一页的链接就是还有下一页（控制台同款）。 */
+function zsParseList(html, host, page) {
+  var doc = new DOMParser().parseFromString(String(html || ""), "text/html");
+  var items = doc.querySelectorAll(".ff-vodlist li");
+  if (!items.length) return null;
+  var cards = [];
+  for (var i = 0; i < items.length; i++) {
+    var li = items[i];
+    var a = li.querySelector("a");
+    if (!a) continue;
+    var href = a.getAttribute("href") || "";
+    var title = (a.getAttribute("title") || "").trim();
+    if (!href || !title) continue;
+    var ref = href;
+    try { ref = new URL(href, host + "/").toString(); } catch (e) { continue; }
+    var desc = ((li.querySelector(".pic-text") || {}).textContent || "").trim();
+    var cover = a.getAttribute("data-original") || "";
+    if (cover) { try { cover = new URL(cover, host + "/").toString(); } catch (e) {} }
+    cards.push({ ref: ref, title: title, cover: cover, desc: desc });
+  }
+  if (!cards.length) return null;
+  var hasMore = new RegExp("-p-" + (page + 1) + "(?=[\"'\\s>])").test(String(html || ""));
+  return { cards: cards, hasMore: hasMore };
+}
+
+/** "00:22:22" / "22:22" 时长串 → 秒（卡片 desc 原样是 pic-text，控制台同款）。 */
+function zsDurationSeconds(desc) {
+  var parts = String(desc || "").trim().split(":").map(function (s) { return Number(s); });
+  if (parts.some(function (n) { return !Number.isFinite(n); })) return 0;
+  if (parts.length === 3) return (parts[0] || 0) * 3600 + (parts[1] || 0) * 60 + (parts[2] || 0);
+  if (parts.length === 2) return (parts[0] || 0) * 60 + (parts[1] || 0);
+  return 0;
+}
+
+/* 规则 lazyRule 原文：
+     var html = JSON.parse(request(input).match(/var cms_player=(.*?)</)[1].replace(";",""))
+     var url = html.url; url = unescape(url); return url
+   详情页原文一次解析完：cms_player 的 url 是播放直链，poster 是封面。 */
+function zsJsUnescape(s) {
+  return String(s || "")
+    .replace(/%u([0-9a-fA-F]{4})/g, function (_, h) { return String.fromCharCode(parseInt(h, 16)); })
+    .replace(/%([0-9a-fA-F]{2})/g, function (_, h) { return String.fromCharCode(parseInt(h, 16)); });
+}
+function zsParsePlay(html) {
+  var m = /var cms_player=(.*?)</.exec(String(html || ""));
+  if (!m || !m[1]) return null;
+  var parsed;
+  try { parsed = JSON.parse(m[1].replace(";", "")); } catch (e) { return null; }
+  if (!parsed || typeof parsed !== "object") return null;
+  var rawUrl = typeof parsed.url === "string" ? parsed.url : "";
+  if (!rawUrl) return null;
+  return {
+    url: zsJsUnescape(rawUrl),
+    poster: typeof parsed.poster === "string" ? parsed.poster : "",
+    playerName: typeof parsed.name === "string" ? parsed.name : ""
+  };
+}
+
+/** 详情页 <title>：「《标题》免费高清在线观看－…」→ 标题本体（控制台同款）。 */
+function zsDetailTitle(html) {
+  var doc = new DOMParser().parseFromString(String(html || ""), "text/html");
+  var t = ((doc.querySelector("title") || {}).textContent || "").trim();
+  var m = /《([^》]*)》/.exec(t);
+  return m ? m[1] : t;
+}
+
+function zsRenderChips() {
+  var box = $("zsChips");
+  if (box) {
+    box.innerHTML = "";
+    zs.classCats.forEach(function (c) {
+      var b = el("button", "chip" + (zs.nav === c.k && zs.navKind === "class" ? " on" : ""), c.n);
+      b.type = "button";
+      b.addEventListener("click", function () { zsLoadCategory(c.k, "class", 1); });
+      box.appendChild(b);
+    });
+  }
+  var box2 = $("zsAreaChips");
+  if (box2) {
+    box2.innerHTML = "";
+    zs.areaCats.forEach(function (c) {
+      var b = el("button", "chip" + (zs.nav === c.k && zs.navKind === "area" ? " on" : ""), c.n);
+      b.type = "button";
+      b.addEventListener("click", function () { zsLoadCategory(c.k, "area", 1); });
+      box2.appendChild(b);
+    });
+  }
+}
+function zsRenderBrowse() {
+  zsRenderChips();
+  var list = $("zsCardList");
+  if (!list) return;
+  list.innerHTML = "";
+  var err = $("zsErr"), empty = $("zsEmpty"), loading = $("zsLoading");
+  err.classList.add("hidden");
+  empty.classList.add("hidden");
+  loading.classList.toggle("hidden", !zs.loading);
+  if (zs.loading) { $("zsPager").classList.add("hidden"); $("zsCountLine").textContent = ""; return; }
+  if (zs.error) {
+    err.classList.remove("hidden");
+    err.querySelector(".err-text").textContent = "取剧失败：" + zs.error;
+    $("zsPager").classList.add("hidden");
+    $("zsCountLine").textContent = "";
+    return;
+  }
+  if (zs.cards.length === 0) {
+    empty.classList.remove("hidden");
+    $("zsPager").classList.add("hidden");
+    $("zsCountLine").textContent = "";
+    return;
+  }
+  $("zsCountLine").textContent = zs.isSearch
+    ? "搜索「" + zs.query + "」· " + zs.cards.length + " 部"
+    : zs.cards.length + " 部";
+  zs.cards.forEach(function (card) {
+    var b = el("button", "v-card");
+    b.type = "button";
+    b.appendChild(coverEl(card.cover, card.title, "v-cover"));
+    var meta = el("span", "v-meta");
+    meta.appendChild(el("span", "v-title", card.title));
+    if (card.desc) meta.appendChild(el("span", "v-desc", card.desc));
+    b.appendChild(meta);
+    b.addEventListener("click", function () { zsOpenVideo(card); });
+    list.appendChild(b);
+  });
+  var pager = $("zsPager");
+  if (zs.isSearch) { pager.classList.add("hidden"); }
+  else {
+    pager.classList.remove("hidden");
+    $("zsPageLabel").textContent = "第 " + zs.page + " 页";
+    $("btnZsPrev").disabled = zs.page <= 1 || zs.loading;
+    $("btnZsNext").disabled = !zs.hasMore || zs.loading;
+  }
+}
+/* host 未定先解 host（失败已在里面报过），再取数；host 已定直接取。 */
+function zsEnsureHostThen(fn) {
+  if (zs.host) return Promise.resolve(zs.host).then(fn);
+  zs.loading = true; zs.error = ""; zsRenderBrowse();
+  return zsResolveHost().then(function () { zs.loading = false; return fn(); }, function (e) {
+    zs.loading = false;
+    zs.error = e instanceof Error ? e.message : String(e);
+    zsRenderBrowse();
+    return Promise.reject(e);
+  });
+}
+function zsLoadCategory(id, kind, page) {
+  zs.nav = id; zs.navKind = kind || "class"; zs.page = page; zs.isSearch = false; zs.query = "";
+  zs.loading = true; zs.error = "";
+  zsRenderBrowse();
+  return zsEnsureHostThen(function () {
+    return zsFetchPage(zsListUrl(zs.host, id, page)).then(function (html) {
+      var r = zsParseList(html, zs.host, page);
+      if (!r) throw new Error("列表为空（可能被门页拦住或分类已变）");
+      zs.cards = r.cards; zs.hasMore = r.hasMore;
+      zs.loading = false; zs.error = "";
+      zsRenderBrowse();
+    });
+  }).catch(function (e) {
+    if (zs.error) return; /* host 失败已在 zsEnsureHostThen 里报过 */
+    zs.loading = false;
+    zs.error = e instanceof Error ? e.message : String(e);
+    zsRenderBrowse();
+  });
+}
+function zsLoadSearch(query, page) {
+  zs.query = query; zs.page = page || 1; zs.isSearch = true;
+  zs.loading = true; zs.error = "";
+  zsRenderBrowse();
+  return zsEnsureHostThen(function () {
+    return zsFetchPage(zsSearchUrl(zs.host, query, zs.page)).then(function (html) {
+      var r = zsParseList(html, zs.host, zs.page);
+      if (!r) { zs.cards = []; zs.hasMore = false; }
+      else { zs.cards = r.cards; zs.hasMore = r.hasMore; }
+      zs.loading = false; zs.error = "";
+      zsRenderBrowse();
+    });
+  }).catch(function (e) {
+    if (zs.error) return; /* host 失败已在 zsEnsureHostThen 里报过 */
+    zs.loading = false;
+    zs.error = e instanceof Error ? e.message : String(e);
+    zsRenderBrowse();
+  });
+}
+function zsOpenVideo(card) {
+  currentDetail = { title: card.title, cover: card.cover, intro: card.desc, episodes: [], zuise: true, zsRef: card.ref };
+  renderDetail();
+  showView("detail");
+  zsEnsureHostThen(function () {
+    return zsFetchPage(card.ref).then(function (html) {
+      var play = zsParsePlay(html);
+      if (!play || !play.url) throw new Error("详情页没找到 cms_player 直链（可能被门页拦住）");
+      var title = zsDetailTitle(html) || card.title;
+      currentDetail.title = title;
+      currentDetail.cover = play.poster || card.cover;
+      currentDetail.episodes = [{
+        num: 1, name: "播放", url: play.url, seconds: zsDurationSeconds(card.desc),
+        pic: play.poster || card.cover, tip: title + (card.desc ? "\n" + card.desc : "")
+      }];
+      renderDetail();
+    });
+  }).catch(function (e) {
+    showToast("打开失败（醉色）：" + (e instanceof Error ? e.message : String(e)));
+    cmsShowView("zs");
+  });
+}
+function zsLoadCurrentEpisode(token) {
+  var ep = player.detail.episodes[player.index];
+  var url = ep ? ep.url : "";
+  if (!url || !genIsDirectUrl(url)) {
+    if (typeof genDiagFail === "function") genDiagFail("epaddr", "这集没有播址");
+    player.playError = "这集没有播址";
+    renderCenter();
+    return Promise.resolve();
+  }
+  /* v70 通用诊断 + v71/v73 m3u8 WASM 路：genPlayDirectUrl 记第 ③ 步 ok、m3u8 走 startH264Wasm。 */
+  return genPlayDirectUrl(url, token);
+}
+function zsShowTab() {
+  cmsShowView("zs");
+  if (!zs.entered) { zs.entered = true; zsLoadCategory(ZS_CLASS_CATS[0].k, "class", 1); }
 }
 
 /* ---------------- 红果短剧（hongguoduanju.com，WorkBuddy，group 6短剧） ----------------
@@ -23258,6 +23676,7 @@ function genDiagTitleFor(d) {
   if (!d) return "播放诊断";
   if (d.cms) return "CMS采集 · 播放诊断";
   if (d.kuwo) return "酷短剧 · 播放诊断";
+  if (d.zuise) return "醉色✈️ · 播放诊断";
   if (d.generic) return "通用源 · 播放诊断";
   return "星芽短剧 · 播放诊断";
 }
@@ -23593,6 +24012,8 @@ function cmsBoot() {
   if (tabKw) tabKw.addEventListener("click", kwShowTab);
   var tabHg = $("tabHg");
   if (tabHg) tabHg.addEventListener("click", hgShowTab);
+  var tabZs = $("tabZs");
+  if (tabZs) tabZs.addEventListener("click", zsShowTab);
   /* v68：诊断页只从播放器进，返回键一律回播放器（进时全屏的恢复全屏）。再试一次重跑整条链。 */
   var hdb = $("btnHgDiagBack");
   if (hdb) hdb.addEventListener("click", function () {
@@ -23632,6 +24053,15 @@ function cmsBoot() {
   if (kn) kn.addEventListener("click", function () { if (!kw.loading && kw.hasMore) kwLoadCategory(kw.nav, kw.page + 1); });
   kwLoadRuleCats();
   kwRenderChips();
+  var zr = $("btnZsRetry");
+  if (zr) zr.addEventListener("click", function () { if (zs.isSearch) zsLoadSearch(zs.query, zs.page); else if (zs.nav) zsLoadCategory(zs.nav, zs.navKind, zs.page); });
+  var zp = $("btnZsPrev");
+  if (zp) zp.addEventListener("click", function () { if (!zs.loading && zs.page > 1 && !zs.isSearch) zsLoadCategory(zs.nav, zs.navKind, zs.page - 1); });
+  var zn = $("btnZsNext");
+  if (zn) zn.addEventListener("click", function () { if (!zs.loading && zs.hasMore && !zs.isSearch) zsLoadCategory(zs.nav, zs.navKind, zs.page + 1); });
+  var zsf = $("zsSearchForm");
+  if (zsf) zsf.addEventListener("submit", function (e) { e.preventDefault(); var q = $("zsSearchInput").value.trim(); if (q) zsLoadSearch(q, 1); });
+  zsRenderChips();
   var rb = $("btnCmsRegistryRetry");
   if (rb) rb.addEventListener("click", function () { loadCmsRegistry(); });
   var br = $("btnBackCmsRegistry");
