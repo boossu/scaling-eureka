@@ -513,7 +513,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 68;
+var PLUGIN_VERSION = 69;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -15285,6 +15285,8 @@ function setMode(m) {
   E.badge.textContent = m === "fallback" ? "WASM 软解" : "原生播放";
   E.video.classList.toggle("hidden", m !== "native");
   E.canvas.classList.toggle("hidden", m !== "fallback");
+  /* v69：切原生/WASM 时刷新诊断按钮（原生播放里它丢过一次）。 */
+  renderHgDiagBtn();
   applyFillStretch();
 }
 function setOrientation(o) {
@@ -15457,6 +15459,8 @@ function hideCenterBtn() {
   if (b) b.remove();
 }
 function renderBottom() {
+  /* v69：诊断按钮放最前刷新——下面 player.detail.episodes 取不到时会抛，按钮不能跟着丢（原生播放时它就这么丢过）。 */
+  renderHgDiagBtn();
   var E = playerEls();
   var displayTime = player.seekPreview !== null ? player.seekPreview : player.time;
   var progress = player.duration > 0 ? Math.min(1, displayTime / player.duration) : 0;
@@ -15470,7 +15474,6 @@ function renderBottom() {
   E.nextBtn.disabled = player.index >= player.detail.episodes.length - 1;
   E.rateBtn.textContent = player.rate + "x";
   renderQualityBtn();
-  renderHgDiagBtn();
   E.volBtn.textContent = player.muted ? "静音" : "音量";
   E.volRange.value = String(player.muted ? 0 : player.volume);
   E.topTitle.textContent = "第 " + player.detail.episodes[player.index].num + " 集";
@@ -15713,6 +15716,8 @@ function playEpisode(index, opts) {
      不再写死竖屏。全屏请求仍在点按手势里立即发出，不等元数据。 */
   var o = initialOrientation(detail);
   player.detail = detail;
+  /* v69：点集即刷新诊断按钮（不等 renderBottom 的 250ms 轮询，原生全屏里它丢过一次）。 */
+  renderHgDiagBtn();
   player.index = index;
   player.h264Redirect = false;
   player.playing = false;
@@ -21566,6 +21571,74 @@ function hgFetchText(url) {
     }, 0);
   });
 }
+/* ---------------- v69：红果媒体分片走原生桥（proxyText，控制台 proxyBinary 同款思路） ----------------
+   原生播放的媒体分片（HG_CENC.openStream 的 Range 拉取）此前全走直连 fetch。
+   v66 已把取流（register/video_model/multi_detail）切到桥上，这里把媒体分片也切过去：
+   - 桥只能回 String：传 encoding "ISO-8859-1"，字节↔字符 1:1 无损往返（charCodeAt & 0xff 还原）；
+     再验体长（206 的体长必须等于请求区间长）与无 U+FFFD（出现即说明桥没用 Latin-1），任一不符回落直连。
+   - 桥不回 Content-Range/Content-Length，拿不到 total；而 fetchMoov 首探必须 total（否则抛“媒体总长度未知”）。
+     所以首探（每集第一次 fetchRange）仍走直连拿 total，之后的 init 段与 1MB 媒体块走桥；桥不行回落直连。
+   - 桥是同步调用（短暂占 JS 线程），包一层 Promise + setTimeout(0) 再调，与 hgPostBinary 同款。
+   直连兜底 hgDirectFetchRange 是 HG_CENC defaultFetchRange 的同款复刻（Range + no-referrer + total 解析），
+   HG_CENC 本体不动。 */
+var hgLastMediaTransport = "direct";
+function hgLatin1ToBytes(s) {
+  var out = new Uint8Array(s.length);
+  for (var i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;
+  return out;
+}
+function hgDirectFetchRange(url, start, end, signal) {
+  var init = { headers: { Range: "bytes=" + start + "-" + end }, referrerPolicy: "no-referrer" };
+  if (signal) init.signal = signal;
+  return fetch(url, init).then(function (res) {
+    if (res.status !== 200 && res.status !== 206) throw new Error("媒体分片请求失败 " + res.status);
+    var total = 0;
+    var cr = res.headers.get("Content-Range") || "";
+    if (cr.indexOf("/") >= 0) {
+      var tail = cr.split("/").pop().trim();
+      if (/^\d+$/.test(tail)) total = parseInt(tail, 10);
+    }
+    if (!total) {
+      var len = res.headers.get("Content-Length") || "";
+      if (/^\d+$/.test(len)) total = parseInt(len, 10);
+    }
+    return res.arrayBuffer().then(function (ab) {
+      return { bytes: new Uint8Array(ab), total: total, status: res.status };
+    });
+  });
+}
+function hgBridgeFetchRange(url, start, end) {
+  /* 桥 Range 拉取（只认 206 且体长与请求区间一致；其它一律回落直连）。返回 {bytes, total:0, status}。 */
+  return new Promise(function (resolve, reject) {
+    setTimeout(function () {
+      var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
+      if (!nf || typeof nf.fetch !== "function") { hgDirectFetchRange(url, start, end).then(resolve, reject); return; }
+      var text = null, status = 0;
+      try {
+        text = nf.fetch(url, JSON.stringify({ method: "GET", headers: { Range: "bytes=" + start + "-" + end }, encoding: "ISO-8859-1" }));
+        if (nf && typeof nf.lastFetchInfo === "function") {
+          var info = nf.lastFetchInfo();
+          if (typeof info === "string") { var code = parseInt(info.split("|")[0], 10); status = isNaN(code) ? 0 : code; }
+        }
+      } catch (e) { text = null; status = 0; }
+      var want = end - start + 1;
+      if (typeof text === "string" && text.length === want && status === 206 && text.indexOf("\ufffd") < 0) {
+        hgLastMediaTransport = "bridge";
+        resolve({ bytes: hgLatin1ToBytes(text), total: 0, status: 206 });
+        return;
+      }
+      hgDirectFetchRange(url, start, end).then(resolve, reject);
+    }, 0);
+  });
+}
+function hgMakeMixedFetchRange() {
+  /* 每集一个：首探走直连（拿 total 给 fetchMoov），之后走桥（不行回落直连）。 */
+  var first = true;
+  return function (url, start, end, signal) {
+    if (first) { first = false; hgLastMediaTransport = "direct"; return hgDirectFetchRange(url, start, end, signal); }
+    return hgBridgeFetchRange(url, start, end);
+  };
+}
 /* ---------------- v64：红果取流诊断面板（控制台同款八步） ----------------
    移植自控制台 VideoPlugin.tsx 的 HgStagesPanel / runHgPipeline。点红果
    一集即重跑整条链，每步状态记进诊断页（#viewHgDiag）里，播放器里点「诊断」查看；失败停在哪一步并写明
@@ -21773,6 +21846,8 @@ function hgLoadCurrentEpisode(token) {
        媒体块后台边下边解密边回调 onChunk，不等整集。 */
     hgDiagSet("moov", "run", "Range 探 moov…");
     return HG_CENC.openStream(realUrl, key, {
+      /* v69：媒体分片走桥（首探直连拿 total，之后走桥；桥不行回落直连）。 */
+      fetchRange: hgMakeMixedFetchRange(),
       onProgress: function (loaded, total) {
         if (token !== player.loadToken) return;
         /* 起播后不再写加载条（后台下载不打扰画面）；缓冲态另走 onState。 */
