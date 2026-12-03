@@ -512,7 +512,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 65;
+var PLUGIN_VERSION = 66;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -20160,17 +20160,61 @@ function hgParseDetail(htmlText) {
     return p.then(function (r) { clearTimeout(timer); return r; },
       function (e) { clearTimeout(timer); throw e; });
   }
+  /* ---------------- v66：二进制取数走原生桥（控制台 proxyBinary 同款） ----------------
+     v508 壳子给 HikerBridge 加了 bodyBase64：optionsJson 里带 bodyBase64 时，
+     原生层 Base64 解码后经 OkHttp 发二进制体（gzip/封口字节不再经 WebView
+     直连）。桥不存在、抛错、返回空或状态非 200 时回落直连 fetchTimeout
+     （旧壳子照旧能用；桥返回空 200 也回落，直连再试一次）。
+     返回 {status, text}（控制台 postBinary 同款形状）；最近一次取数实际
+     走的通道记在 hgLastBinaryTransport（"bridge"|"direct"），供第 ③ 步标注。 */
+  var hgLastBinaryTransport = "direct";
+  function hgBridgeStatus() {
+    try {
+      var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
+      if (!nf || typeof nf.lastFetchInfo !== "function") return 0;
+      var info = nf.lastFetchInfo();
+      if (typeof info !== "string") return 0;
+      var code = parseInt(info.split("|")[0], 10);
+      return isNaN(code) ? 0 : code;
+    } catch (e) { return 0; }
+  }
+  function hgPostBinaryDirect(url, headers, body) {
+    hgLastBinaryTransport = "direct";
+    return fetchTimeout(url, { method: "POST", headers: headers, body: body }, 20000)
+      .then(function (res) {
+        return res.text().then(function (txt) { return { status: res.status, text: txt }; });
+      });
+  }
+  function hgPostBinary(url, headers, body) {
+    var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
+    if (!nf || typeof nf.fetch !== "function") return hgPostBinaryDirect(url, headers, body);
+    /* 延后一拍再调同步桥，让调用方刚写的“取流中…”先画出来（同 v64 hgFetchText）。 */
+    return new Promise(function (resolve, reject) {
+      setTimeout(function () {
+        var text = null, status = 0;
+        try {
+          text = nf.fetch(url, JSON.stringify({ method: "POST", headers: headers, bodyBase64: b64encode(body) }));
+          status = hgBridgeStatus();
+        } catch (e) { text = null; status = 0; }
+        if (typeof text === "string" && text.length > 0 && status === 200) {
+          hgLastBinaryTransport = "bridge";
+          resolve({ status: 200, text: text });
+          return;
+        }
+        /* 桥不存在/抛错/空体/非 200：回落直连（旧壳子照旧能用）。 */
+        hgPostBinaryDirect(url, headers, body).then(resolve, reject);
+      }, 0);
+    });
+  }
   function registerIdentity() {
     var now = Date.now();
     var cdid = uuidv4();
     return buildBody(now, cdid).then(function (body) {
       var headers = buildHeaders(body, now);
-      return fetchTimeout(REGISTER_URL, { method: "POST", headers: headers, body: body }, 20000)
-        .then(function (res) {
-          return res.arrayBuffer().then(function (buf) {
-            return parseResponse(new Uint8Array(buf), res.status);
-          });
-        });
+      return hgPostBinary(REGISTER_URL, headers, body).then(function (r) {
+        /* 桥回正文串、直连回 Response.text：parseResponse 只认文本，转回字节再解（TD.decode(utf8(text)) === text，等价）。 */
+        return parseResponse(utf8(r.text), r.status);
+      });
     });
   }
 
@@ -20261,12 +20305,10 @@ function hgParseDetail(htmlText) {
         "Content-Encoding": "gzip"
       };
       for (var hk in signed.headers) headers[hk] = signed.headers[hk];
-      return fetchTimeout(signed.url, { method: "POST", headers: headers, body: body }, 20000)
-        .then(function (res) {
-          if (res.status !== 200) throw new Error("video_model 接口 HTTP " + res.status);
-          return res.text();
-        })
-        .then(function (txt) {
+      return hgPostBinary(signed.url, headers, body)
+        .then(function (r) {
+          if (r.status !== 200) throw new Error("video_model 接口 HTTP " + r.status);
+          var txt = r.text;
           if (!txt.trim()) throw new Error("video_model 接口 HTTP 200 空响应");
           var j;
           try { j = JSON.parse(txt); } catch (e) { throw new Error("video_model 响应不是 JSON"); }
@@ -20334,12 +20376,10 @@ function hgParseDetail(htmlText) {
         "Content-Encoding": "gzip"
       };
       for (var hk in signed.headers) headers[hk] = signed.headers[hk];
-      return fetchTimeout(signed.url, { method: "POST", headers: headers, body: body }, 20000)
-        .then(function (res) {
-          if (res.status !== 200) throw new Error("multi_video_detail HTTP " + res.status);
-          return res.text();
-        })
-        .then(function (txt) {
+      return hgPostBinary(signed.url, headers, body)
+        .then(function (r) {
+          if (r.status !== 200) throw new Error("multi_video_detail HTTP " + r.status);
+          var txt = r.text;
           if (!txt.trim()) throw new Error("multi_video_detail 空响应");
           var j;
           try { j = JSON.parse(txt); } catch (e) { throw new Error("multi_video_detail 响应不是 JSON"); }
@@ -20564,6 +20604,7 @@ function hgParseDetail(htmlText) {
     decryptSpadeUrl: decryptSpadeUrl,
     deriveContentKey: deriveContentKey,
     clearIdentity: clearIdentity,
+    lastTransport: function () { return hgLastBinaryTransport; },
     _internals: {
       md5: md5, sm3: sm3, gzipBytes: gzipBytes, sha512: sha512,
       medusaV5: medusaV5, heliosV5: heliosV5, branchV5: branchV5,
@@ -21496,9 +21537,9 @@ function hgStartMse(video, session, token) {
    JS 上（HikerRunner 的同款桥挂名是 "HikerBridge"，不在插件页）。
    与控制台 proxyText 同款：原生层 OkHttp 去拉 hongguoduanju.com 的
    HTML/JSON，浏览器不直连。桥不存在、抛错或返回空时回落直连 fetchText。
-   注意：桥的 fetch 只收 String 体（makeBody 不解 base64），二进制请求体
-   （video_model/register/multi_detail 的 gzip 体）走不了桥，仍走直连；
-   不要把 gzip 字节硬转 String（会坏），等壳子改动才支持二进制体。 */
+   v66：二进制取数（video_model/register/multi_detail 的 gzip/封口体）
+   也走桥（v508 壳子支持 bodyBase64，见 HG_V5 内 hgPostBinary）；桥不
+   可用时回落直连。不要把 gzip 字节硬转 String（会坏）。 */
 var hgLastTransport = "direct";
 function hgFetchText(url) {
   return new Promise(function (resolve, reject) {
@@ -21558,6 +21599,13 @@ function hgDiagFirstFailed() {
     if (hgDiagStages[i].status === "fail") return hgDiagStages[i].id;
   }
   return "";
+}
+/* v66：第 ③ 步的传输标注取自 HG_V5 最近一次二进制取数的实际通道。 */
+function hgModelTransport() {
+  try {
+    if (typeof HG_V5 !== "undefined" && HG_V5 && typeof HG_V5.lastTransport === "function" && HG_V5.lastTransport() === "bridge") return "桥";
+  } catch (e) {}
+  return "直连";
 }
 function hgDiagSkipWhy(id) {
   if (id === "model") return "取流没拿到流：没有密文可解、没有流可播。WASM 回落只在已取到流但原生/MSE 播不了时才触发，这一步失败与回落无关。";
@@ -21682,11 +21730,11 @@ function hgLoadCurrentEpisode(token) {
     player.loadState = "\u6b63\u5728\u53d6 " + hgV5.quality + "p \u64ad\u5740\u2026";
     renderCenter();
     hgDiagSet("vids", "ok", "共 " + vids.length + " 个 vid · 本集 vid=" + vid);
-    hgDiagSet("model", "run", "签名 + 取流中…（直连：原生桥暂不支持二进制请求体）");
+    hgDiagSet("model", "run", "签名 + 取流中…");
     return HG_V5.vmModel(vid);
   }).then(function (model) {
     if (token !== player.loadToken) return;
-    hgDiagSet("model", "ok", "已取回播放模型（直连）");
+    hgDiagSet("model", "ok", "已取回播放模型（" + hgModelTransport() + "）");
     hgDiagSet("key", "run", "选清晰度并派生内容密钥…");
     var rows = HG_V5.videoListFromModel(model);
     var picked = HG_V5.selectQuality(rows, hgV5.quality);
@@ -21796,8 +21844,8 @@ function hgLoadCurrentEpisode(token) {
        回落只在已取到流但原生/MSE 播不了时才触发。 */
     var _hgMsg = e instanceof Error ? e.message : String(e);
     var _hgFailStep = hgDiagFirstFailed() || hgDiagCurrent || "model";
-    /* v64：第 ③ 步失败时在面板里也标注传输方式（直连）。 */
-    var _hgFailErr = (_hgFailStep === "model") ? new Error(_hgMsg + "（直连）") : e;
+    /* v66：第 ③ 步失败时在面板里标注实际传输方式（桥/直连）。 */
+    var _hgFailErr = (_hgFailStep === "model") ? new Error(_hgMsg + "（" + hgModelTransport() + "）") : e;
     hgDiagFail(_hgFailStep, _hgFailErr, hgDiagSkipWhy(_hgFailStep));
     if (_hgFailStep === "model") {
       player.playError = "红果取流失败：" + _hgMsg + "。没取到流就没有可解密、可播放的东西；WASM 回落只在已取到流但原生播不了时才触发。";
