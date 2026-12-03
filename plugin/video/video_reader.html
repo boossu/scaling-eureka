@@ -510,7 +510,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 60;
+var PLUGIN_VERSION = 61;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -22615,35 +22615,15 @@ function hgLoadCurrentEpisode(token) {
       player._hgSession = session;
       player._hgPendingChunks = [];
       player._hgReplayChunks = [];
-      /* v14：先试 MSE（只在 MediaSource 认 HEVC 时走），桌面 Chromium
-         不支持 HEVC MSE（预期）→ 优雅回落到 WASM，不报错。
-         v18：本集 MSE 已失败过（_hgMseFailedToken === token）时不再试，
-         直接走回落——“再试一次”别再进同一个坑。 */
-      var video = $("nativeVideo");
-      var mseP;
-      if (player._hgMseFailedToken === token) {
-        console.warn("[hg] MSE 已失败过，本集直接走回落");
-        mseP = Promise.resolve({ ok: false, reason: "MSE 已失败过" });
-      } else {
-        mseP = hgStartMse(video, session, token);
-      }
-      return mseP.then(function (r) {
-        if (token !== player.loadToken) return;
-        if (r && r.ok) {
-          player.duration = r.duration || player.duration;
-          setMode("native");
-          return;
-        }
-        /* MSE 不走 → WASM 回落（流式喂样）。 */
-        setMode("fallback");
-        var fb = getFallbackPlayer();
-        if (!fb) throw new Error("\u56de\u843d\u64ad\u653e\u5668\u4e0d\u53ef\u7528");
-        return fb.loadStream(session, token).then(function (info) {
-          if (token !== player.loadToken || !info) return;
-          player.duration = info.duration;
-          return fb.play().then(function () {
-            if (token === player.loadToken) setPlaying(true);
-          });
+      /* v61：红果直接走 WASM 回落（用户定：红果要另一个播放器，原生不走 MSE）。 */
+      setMode("fallback");
+      var fb = getFallbackPlayer();
+      if (!fb) throw new Error("\u56de\u843d\u64ad\u653e\u5668\u4e0d\u53ef\u7528");
+      return fb.loadStream(session, token).then(function (info) {
+        if (token !== player.loadToken || !info) return;
+        player.duration = info.duration;
+        return fb.play().then(function () {
+          if (token === player.loadToken) setPlaying(true);
         });
       });
     });
@@ -22652,7 +22632,7 @@ function hgLoadCurrentEpisode(token) {
     if (token !== player.loadToken) return;
     if (!player.hgRetried) {
       player.hgRetried = true;
-      try { localStorage.removeItem("hgV5Identity"); } catch (err) {}
+      try { HG_V5.clearIdentity(); } catch (err) {}
       hgLoadCurrentEpisode(token);
       return;
     }
