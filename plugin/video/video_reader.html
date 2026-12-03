@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 74;
+var PLUGIN_VERSION = 75;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14237,7 +14237,9 @@ Object.defineProperty(H264WasmPlayer.prototype, "duration", { get: function () {
 Object.defineProperty(H264WasmPlayer.prototype, "paused", { get: function () { return this.state !== "playing"; } });
 Object.defineProperty(H264WasmPlayer.prototype, "currentState", { get: function () { return this.state; } });
 
-/* 直连取字节；失败回落壳子 NativeFetch 桥（Latin-1 无损往返，v69 同款校验）。 */
+/* 直连取字节；失败回落壳子 NativeFetch 桥（Latin-1 无损往返，v69 同款校验）。
+   注意：桥是同步调用（nf.fetch 直接返回整段字节），会阻塞 JS 主线程直到 OkHttp 取完；
+   fetchBytes 在起播后不许调它（见 v75），否则播中取流冻住整个界面。 */
 H264WasmPlayer.prototype.fetchBytesBridge = function (url) {
   return new Promise(function (resolve, reject) {
     setTimeout(function () {
@@ -14257,13 +14259,23 @@ H264WasmPlayer.prototype.fetchBytesBridge = function (url) {
     }, 0);
   });
 };
-H264WasmPlayer.prototype.fetchBytes = function (url) {
+H264WasmPlayer.prototype.fetchBytes = function (url, segIdx) {
   var self = this;
   return fetch(url).then(function (res) {
     if (!res.ok) throw new Error("HTTP " + res.status);
     return res.arrayBuffer();
   }).then(function (ab) { return new Uint8Array(ab); })
   .catch(function (e) {
+    /* v75：同步桥绝不许冻住界面。NativeFetch.fetch 是同步 Java 调用（OkHttp 全程占主线程），
+       分片取流一旦回落到桥，主线程就被堵死（复现 v75_freeze_repro：每分片堵 2 秒，16 秒的集
+       总共堵 16 秒，点按往返 8.3 秒、rAF 间隙 2.2 秒；桥 5 秒时单次求值等 20 秒、首帧 25 秒；
+       只守 _started 仍不够——4 个 worker 并发取分片时首帧前的 6 次桥调用照样把首帧拖到 12 秒）。
+       所以桥只许用在关键路径上，每次重试都重判：①起播后（_started）一律不许；②起播前也只许
+       卡住贴片指针的那一个分片（segIdx === _appendIdx），预取的分片不许用桥。
+       不在关键路径上的直连失败只重试直连（异步、不冻界面），播到缺口如实显示“正在加载…”。
+       segIdx 不传时（非分片调用）沿用旧行为。 */
+    if (self._started) throw e;
+    if (typeof segIdx === "number" && segIdx !== self._appendIdx) throw e;
     return self.fetchBytesBridge(url).catch(function () { throw e; });
   });
 };
@@ -14378,12 +14390,14 @@ H264WasmPlayer.prototype.load = async function (m3u8Url) {
     this._readyReject = readyReject;
     var fetchOneAttempt = async function (idx) {
       var seg = parsed.segments[idx];
-      var bytes = await self.fetchBytes(seg.uri);
+      /* v75：把分片序号传给 fetchBytes，让它每次重试都能重判桥是否在关键路径上
+         （起播前且本分片正是卡住贴片指针的那一个才许用桥）。密钥与分片同属一次取流，共用同一序号。 */
+      var bytes = await self.fetchBytes(seg.uri, idx);
       if (seq !== self.loadSeq || self.destroyed) throw new Error("已切集");
       if (seg.keyUri) {
         var keyBytes = keyCache[seg.keyUri];
         if (!keyBytes) {
-          keyBytes = await self.fetchBytes(seg.keyUri);
+          keyBytes = await self.fetchBytes(seg.keyUri, idx);
           keyCache[seg.keyUri] = keyBytes;
         }
         bytes = await self.decryptSegment(bytes, keyBytes, seg.iv);
