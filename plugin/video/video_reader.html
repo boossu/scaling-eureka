@@ -237,8 +237,7 @@ img{display:block}
 </head>
 <body>
 <div id="app">
-  <!-- v60：小程序卡片页（hub）——只放来源卡片 + 导入；点卡片进 #viewSource
-       看该小程序的分类页。无聚合顶栏，顶栏由 APK 固定显示。 -->
+  <!-- 浏览：规则卡片 + 分类 + 搜索 + 列表（无聚合顶栏，顶栏由 APK 固定显示） -->
   <section id="viewBrowse">
     <div style="padding-top:16px"><button type="button" class="back-btn" id="btnHomeBrowse">‹ 主页</button></div>
     <div class="src-tabs" id="srcTabs" role="group" aria-label="来源">
@@ -257,11 +256,6 @@ img{display:block}
     </div>
     <p class="hub-note">导入的规则存在本机（IndexedDB），刷新还在；通用引擎已接，可播。</p>
     <input type="file" id="hubFileInput" accept=".json,application/json" style="display:none">
-  </section>
-
-  <!-- v60：小程序分类页——点卡片后进这里（分类 + 搜索 + 列表）；“‹ 小程序”回卡片页。 -->
-  <section id="viewSource" class="hidden">
-    <div style="padding-top:16px"><button type="button" class="back-btn" id="btnBackHub">‹ 小程序</button></div>
     <div id="xyBrowse">
     <div id="rules"><div class="rule-row">
       <button type="button" class="rule-card" id="ruleCard">
@@ -510,7 +504,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 61;
+var PLUGIN_VERSION = 62;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -15168,20 +15162,14 @@ function loadSearch(query) {
 function showView(name) {
   /* v30：播放器是详情页上的浮层，不再另起一页——showView("player") 只掀开
      浮层，不隐藏详情页（详情页留在底下，关浮层即回来）；其它视图照旧
-     切换并停播。
-     v60：卡片页与分类页分开——"hub" 是小程序卡片页（#viewBrowse），
-     "source" 是当前小程序的分类页（#viewSource）；旧调用 "browse" 即
-     "source"（详情返回、通用源入口都回分类页，不回卡片页）。 */
+     切换并停播。 */
   if (name === "player") {
     $("viewPlayer").classList.remove("hidden");
     return;
   }
-  if (name === "browse") name = "source";
   $("viewPlayer").classList.add("hidden");
-  var viewMap = { hub: "viewBrowse", source: "viewSource", detail: "viewDetail" };
-  var showId = viewMap[name] || "viewBrowse";
-  ["viewBrowse", "viewSource", "viewDetail"].forEach(function (id) {
-    $(id).classList.toggle("hidden", id !== showId);
+  ["viewBrowse", "viewDetail"].forEach(function (id) {
+    $(id).classList.toggle("hidden", id !== "view" + name.charAt(0).toUpperCase() + name.slice(1));
   });
   exitPlayer();
 }
@@ -16976,13 +16964,11 @@ function upsertGenericSource(def) {
    showView("browse") + cmsShowView(id)），行为一字不动。 */
 function srcTone(i) { return "t" + (i % 6); }
 function srcTabClick(s) {
-  /* v60：点卡片先进该小程序的分类页（#viewSource），再切该源的内容。 */
-  showView("source");
   if (s.id === "xy") { cmsShowTabXy(); return; }
   if (s.id === "cms") { cmsShowTabCms(); return; }
   if (s.id === "kuwo") { kwShowTab(); return; }
   if (s.id === "hongguo") { hgShowTab(); return; }
-  cmsShowView(s.id);
+  showView("browse"); cmsShowView(s.id);
   var st8 = null; try { st8 = genStateFor(s); } catch (e) {} /* v51 T8：搜完点来源卡回默认列表——浏览态只重渲染，isSearch 不清、搜索结果一直留着；点卡时若在搜索态，清掉并重载默认列表（非搜索态不重取，保留已加载的列表）。 */
   if (st8 && st8.isSearch) genLoadCategory(s.id, (st8.cats && st8.cats[0] && st8.cats[0].k) || "", 1, false);
 }
@@ -22615,15 +22601,35 @@ function hgLoadCurrentEpisode(token) {
       player._hgSession = session;
       player._hgPendingChunks = [];
       player._hgReplayChunks = [];
-      /* v61：红果直接走 WASM 回落（用户定：红果要另一个播放器，原生不走 MSE）。 */
-      setMode("fallback");
-      var fb = getFallbackPlayer();
-      if (!fb) throw new Error("\u56de\u843d\u64ad\u653e\u5668\u4e0d\u53ef\u7528");
-      return fb.loadStream(session, token).then(function (info) {
-        if (token !== player.loadToken || !info) return;
-        player.duration = info.duration;
-        return fb.play().then(function () {
-          if (token === player.loadToken) setPlaying(true);
+      /* v14：先试 MSE（只在 MediaSource 认 HEVC 时走），桌面 Chromium
+         不支持 HEVC MSE（预期）→ 优雅回落到 WASM，不报错。
+         v18：本集 MSE 已失败过（_hgMseFailedToken === token）时不再试，
+         直接走回落——“再试一次”别再进同一个坑。 */
+      var video = $("nativeVideo");
+      var mseP;
+      if (player._hgMseFailedToken === token) {
+        console.warn("[hg] MSE 已失败过，本集直接走回落");
+        mseP = Promise.resolve({ ok: false, reason: "MSE 已失败过" });
+      } else {
+        mseP = hgStartMse(video, session, token);
+      }
+      return mseP.then(function (r) {
+        if (token !== player.loadToken) return;
+        if (r && r.ok) {
+          player.duration = r.duration || player.duration;
+          setMode("native");
+          return;
+        }
+        /* MSE 不走 → WASM 回落（流式喂样）。 */
+        setMode("fallback");
+        var fb = getFallbackPlayer();
+        if (!fb) throw new Error("\u56de\u843d\u64ad\u653e\u5668\u4e0d\u53ef\u7528");
+        return fb.loadStream(session, token).then(function (info) {
+          if (token !== player.loadToken || !info) return;
+          player.duration = info.duration;
+          return fb.play().then(function () {
+            if (token === player.loadToken) setPlaying(true);
+          });
         });
       });
     });
@@ -22632,7 +22638,7 @@ function hgLoadCurrentEpisode(token) {
     if (token !== player.loadToken) return;
     if (!player.hgRetried) {
       player.hgRetried = true;
-      try { HG_V5.clearIdentity(); } catch (err) {}
+      try { localStorage.removeItem("hgV5Identity"); } catch (err) {}
       hgLoadCurrentEpisode(token);
       return;
     }
@@ -22764,7 +22770,6 @@ function boot() {
     window.scrollTo(0, 0);
   });
   $("btnBackDetail").addEventListener("click", function () { showView("browse"); });
-  $("btnBackHub").addEventListener("click", function () { showView("hub"); }); /* v60：分类页回卡片页 */
   if (cats[0]) { browse.nav = cats[0].k; loadCategory(cats[0].k, 1); }
   cmsBoot();
   /* v15 P0：hub / 导入 / 沙箱。导入存储异步加载，内置四源不受影响。 */
