@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 77;
+var PLUGIN_VERSION = 78;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14275,11 +14275,33 @@ H264WasmPlayer.prototype.fetchBytesBridge = function (url) {
 };
 H264WasmPlayer.prototype.fetchBytes = function (url, segIdx, signal) {
   var self = this;
-  return (signal ? fetch(url, { signal: signal }) : fetch(url)).then(function (res) {
+  /* v78：取流超时（案卷 id 28）——fetch 本身无超时，挂起的请求（服务器只接不回、移动网络
+     stalls）永不决出，fetchWithRetry 永不进 catch、不重试、不触发 6 次致命路径，worker
+     永久占住，readyPromise 永不决出，播放器永久卡 loading、无报错（双击快进后卡住不动）。
+     给每次直连取流加 15 秒超时（20 秒规矩内）：超时即 abort，按失败走现有重试/致命路。
+     超时覆盖响应头 + 体全程（只在体收完或出错时清定时器，防“回了头、体挂起”仍卡死）；
+     超时 abort 与 load 切集 abort 同为 AbortError，v76 的“abort 不回落桥”照旧，
+     seq 检查区分新旧 load（旧 load 的超时/切集 abort 在 fetchWithRetry 里静默丢弃）。 */
+  var fetchSignal = signal, timeoutId = null;
+  if (typeof AbortController !== "undefined") {
+    var timeoutCtrl = new AbortController();
+    if (signal) {
+      if (signal.aborted) timeoutCtrl.abort();
+      else signal.addEventListener("abort", function () { timeoutCtrl.abort(); }, { once: true });
+    }
+    /* 超时 abort 带可读原因（DOMException，name 仍为 AbortError）：致命时界面显示
+       “取流超时（15s 无响应）”而不是浏览器默认的 “signal is aborted without reason”。 */
+    var timeoutReason = (typeof DOMException !== "undefined")
+      ? new DOMException("取流超时（15s 无响应）", "AbortError") : undefined;
+    timeoutId = setTimeout(function () { timeoutCtrl.abort(timeoutReason); }, 15000);
+    fetchSignal = timeoutCtrl.signal;
+  }
+  return (fetchSignal ? fetch(url, { signal: fetchSignal }) : fetch(url)).then(function (res) {
     if (!res.ok) throw new Error("HTTP " + res.status);
     return res.arrayBuffer();
-  }).then(function (ab) { return new Uint8Array(ab); })
+  }).then(function (ab) { if (timeoutId) clearTimeout(timeoutId); return new Uint8Array(ab); })
   .catch(function (e) {
+    if (timeoutId) clearTimeout(timeoutId);
     /* v76 补：被 abort 的取流不是网络失败，绝不回落同步桥（旧 load 的废取流回落桥会同步堵主线程）。 */
     if (e && e.name === "AbortError") throw e;
     /* v75：同步桥绝不许冻住界面。NativeFetch.fetch 是同步 Java 调用（OkHttp 全程占主线程），
