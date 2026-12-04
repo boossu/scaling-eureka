@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 76;
+var PLUGIN_VERSION = 75;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14219,20 +14219,6 @@ function H264WasmPlayer(canvas, events) {
   this._freezeBase = 0;
   this._readyResolve = null;
   this._readyReject = null;
-  /* v76：快进跳段重载状态。_bridgeBarred：跳段重载期间也禁同步桥（v75 两道门在起播后
-     的延续——重载时 _started 已被 reset 成 false，不另设此闸桥会重新放行）；
-     _readyBasePts：起播条件按“自跳段点起够 2 秒画面”算（_maxPts 是绝对 PTS）；
-     _playlist/_m3u8Url：重载复用已解析的清单，不重取；_audioBaseDirty：跳段后音频基数
-     须从首帧绝对 PTS 重算；_reloadPlay/_userPaused：重载后是否恢复播出。 */
-  this._bridgeBarred = false;
-  this._seekReload = false;
-  this._readyBasePts = 0;
-  this._playlist = null;
-  this._m3u8Url = null;
-  this._audioBaseDirty = false;
-  this._reloadPlay = false;
-  this._userPaused = false;
-  this._fetchAbort = null;
   /* v71 修：与 HEVC 回落共用的方法不能在类定义处直接借用——HevcFallbackPlayer.prototype 的方法
      赋值语句在本块靠后才执行，定义时拷过来全是 undefined（首测根因：load 里 this.setState 即抛、
      clock 恒错）。构造时整块脚本已执行完，原型方法齐全，在此拷一次。 */
@@ -14273,15 +14259,13 @@ H264WasmPlayer.prototype.fetchBytesBridge = function (url) {
     }, 0);
   });
 };
-H264WasmPlayer.prototype.fetchBytes = function (url, segIdx, signal) {
+H264WasmPlayer.prototype.fetchBytes = function (url, segIdx) {
   var self = this;
-  return (signal ? fetch(url, { signal: signal }) : fetch(url)).then(function (res) {
+  return fetch(url).then(function (res) {
     if (!res.ok) throw new Error("HTTP " + res.status);
     return res.arrayBuffer();
   }).then(function (ab) { return new Uint8Array(ab); })
   .catch(function (e) {
-    /* v76 补：被 abort 的取流不是网络失败，绝不回落同步桥（旧 load 的废取流回落桥会同步堵主线程）。 */
-    if (e && e.name === "AbortError") throw e;
     /* v75：同步桥绝不许冻住界面。NativeFetch.fetch 是同步 Java 调用（OkHttp 全程占主线程），
        分片取流一旦回落到桥，主线程就被堵死（复现 v75_freeze_repro：每分片堵 2 秒，16 秒的集
        总共堵 16 秒，点按往返 8.3 秒、rAF 间隙 2.2 秒；桥 5 秒时单次求值等 20 秒、首帧 25 秒；
@@ -14290,18 +14274,17 @@ H264WasmPlayer.prototype.fetchBytes = function (url, segIdx, signal) {
        卡住贴片指针的那一个分片（segIdx === _appendIdx），预取的分片不许用桥。
        不在关键路径上的直连失败只重试直连（异步、不冻界面），播到缺口如实显示“正在加载…”。
        segIdx 不传时（非分片调用）沿用旧行为。 */
-    if (self._started || self._bridgeBarred) throw e;
+    if (self._started) throw e;
     if (typeof segIdx === "number" && segIdx !== self._appendIdx) throw e;
     return self.fetchBytesBridge(url).catch(function () { throw e; });
   });
 };
-H264WasmPlayer.prototype.fetchText = function (url, signal) {
+H264WasmPlayer.prototype.fetchText = function (url) {
   var self = this;
-  return (signal ? fetch(url, { signal: signal }) : fetch(url)).then(function (res) {
+  return fetch(url).then(function (res) {
     if (!res.ok) throw new Error("HTTP " + res.status);
     return res.text();
   }).catch(function (e) {
-    if (e && e.name === "AbortError") throw e;
     return self.fetchBytesBridge(url).then(function (b) {
       var s = "";
       for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
@@ -14333,8 +14316,6 @@ H264WasmPlayer.prototype.resetEpisode = function () {
   this._fetchError = null; this._maxPts = 0;
   this._buffering = false; this._freezeBase = 0; this._readyResolve = null; this._readyReject = null;
   this._audioWaiting = false;
-  this._bridgeBarred = false; this._seekReload = false; this._readyBasePts = 0;
-  this._audioBaseDirty = false; this._reloadPlay = false; this._userPaused = false;
   /* 音频元素复用（与 HEVC 回落同款）：只停住不清掉，元素留着给 prepareAudioEarly 复用。 */
   if (this.audio) {
     try { this.audio.pause(); } catch (e) {}
@@ -14347,66 +14328,36 @@ H264WasmPlayer.prototype.resetEpisode = function () {
   this.audioFailed = false; this.audioAttached = false;
 };
 
-H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
+H264WasmPlayer.prototype.load = async function (m3u8Url) {
   if (this.destroyed) throw new Error("播放器已销毁");
-  /* v76：快进跳段重载——opts.startSeg/startTime：从目标分片起重取；seekReload：
-     复用已解析的清单、不重写八步诊断、取不到不致命（一直重试，播到缺口如实缓冲）。 */
-  opts = opts || {};
-  var startSeg = opts.startSeg || 0;
-  var startTime = opts.startTime || 0;
-  var seekReload = !!opts.seekReload;
   var seq = ++this.loadSeq;
   var self = this;
-  /* v76 补：新 load 一律先停掉旧 load 在飞的分片——旧 load 的 4 个 worker 各占一条连接，
-     浏览器同 host 只许 6 条并发；重载的取流排在旧 load 的废取流后面，首帧被拖到 5 秒开外
-     （探针 A：重载 seg7 取了 5870ms；探针 B：二次重载 seg10 取了 7607ms）。
-     信号随闭包传给本 load 的取流（不读 this._fetchAbort——旧 worker 重试时读到的是新控制器，
-     废取流就停不掉）；旧 worker 的取流被拒后由 fetchWithRetry 里的 seq 检查静默丢弃。 */
-  if (this._fetchAbort) { try { this._fetchAbort.abort(); } catch (e) {} }
-  var fetchSignal = null;
-  if (typeof AbortController !== "undefined") {
-    this._fetchAbort = new AbortController();
-    fetchSignal = this._fetchAbort.signal;
-  }
-  this._m3u8Url = m3u8Url;
   this.setState("loading");
   this.resetEpisode();
   this.prepareAudioEarly();
-  this._seekReload = seekReload;
-  this._bridgeBarred = seekReload;
-  this._readyBasePts = startTime;
-  this._reloadPlay = !!opts.resumePlaying;
-  this._audioBaseDirty = startSeg > 0;
-  if (startTime) this.clockBase = startTime;
   var diagPhase = "fetch";
   try {
-    /* ① 清单（主清单取最高码率变体）。跳段重载复用已解析的清单，不重取。 */
-    var parsed;
-    if (seekReload && this._playlist) {
-      parsed = this._playlist;
-    } else {
-      var playlistText = await this.fetchText(m3u8Url, fetchSignal);
+    /* ① 清单（主清单取最高码率变体）。 */
+    var playlistText = await this.fetchText(m3u8Url);
+    if (seq !== this.loadSeq || this.destroyed) return null;
+    var parsed = H264Mod.parseM3u8(playlistText, m3u8Url);
+    if (parsed.isMaster) {
+      if (!parsed.variants.length) throw new Error("主清单里没有可播的变体");
+      var variantUrl = parsed.variants[0].uri;
+      playlistText = await this.fetchText(variantUrl);
       if (seq !== this.loadSeq || this.destroyed) return null;
-      parsed = H264Mod.parseM3u8(playlistText, m3u8Url);
-      if (parsed.isMaster) {
-        if (!parsed.variants.length) throw new Error("主清单里没有可播的变体");
-        var variantUrl = parsed.variants[0].uri;
-        playlistText = await this.fetchText(variantUrl, fetchSignal);
-        if (seq !== this.loadSeq || this.destroyed) return null;
-        parsed = H264Mod.parseM3u8(playlistText, variantUrl);
-      }
-      this._playlist = parsed;
+      parsed = H264Mod.parseM3u8(playlistText, variantUrl);
     }
     if (!parsed.segments.length) throw new Error("清单里没有分片");
     this.segmentsTotal = parsed.segments.length;
-    if (!seekReload && typeof genDiagSet === "function") {
+    if (typeof genDiagSet === "function") {
       genDiagSet("fetch", "ok", "清单已解析 · " + parsed.segments.length + " 个分片");
       genDiagSet("decode", "run", "分片解封装中…");
     }
     /* ② WASM 解码器。 */
     diagPhase = "wasm";
     this.h264Api = await getH264Decoder();
-    if (!seekReload && typeof genDiagSet === "function") genDiagSet("wasm", "ok", "OpenH264 2.7.0 已加载");
+    if (typeof genDiagSet === "function") genDiagSet("wasm", "ok", "OpenH264 2.7.0 已加载");
     if (seq !== this.loadSeq || this.destroyed) return null;
     this.decoderPtr = this.h264Api.create();
     if (!this.decoderPtr) throw new Error("OpenH264 解码器创建失败");
@@ -14418,7 +14369,7 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
     this.segmentsTotal = total;
     this.durationSec = parsed.duration || 0;
     this._segResults = new Array(total);
-    this._appendIdx = startSeg;
+    this._appendIdx = 0;
     this._appendedSegs = 0;
     this._audioPending = [];
     this._audioBaseSamples = 0;
@@ -14441,12 +14392,12 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
       var seg = parsed.segments[idx];
       /* v75：把分片序号传给 fetchBytes，让它每次重试都能重判桥是否在关键路径上
          （起播前且本分片正是卡住贴片指针的那一个才许用桥）。密钥与分片同属一次取流，共用同一序号。 */
-      var bytes = await self.fetchBytes(seg.uri, idx, fetchSignal);
+      var bytes = await self.fetchBytes(seg.uri, idx);
       if (seq !== self.loadSeq || self.destroyed) throw new Error("已切集");
       if (seg.keyUri) {
         var keyBytes = keyCache[seg.keyUri];
         if (!keyBytes) {
-          keyBytes = await self.fetchBytes(seg.keyUri, idx, fetchSignal);
+          keyBytes = await self.fetchBytes(seg.keyUri, idx);
           keyCache[seg.keyUri] = keyBytes;
         }
         bytes = await self.decryptSegment(bytes, keyBytes, seg.iv);
@@ -14472,7 +14423,7 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
           attempts++;
           /* 起播前分片就取不到：重试 6 次还不行即致命（load 抛错走现有错误路，界面显示失败）。
              起播后：后台一直重试（退避上限 10 秒），播到缺口时显示“正在加载…”，取到即续播。 */
-          if (attempts >= 6 && !self._started && !self._seekReload) {
+          if (attempts >= 6 && !self._started) {
             self._fetchError = { idx: idx, msg: (e instanceof Error ? e.message : String(e)) };
             if (typeof genDiagSet === "function") genDiagSet("fetchAll", "fail", "第 " + (idx + 1) + " 个分片取流失败（已重试 6 次）");
             diagReported = true;
@@ -14484,7 +14435,7 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
         }
       }
     };
-    var nextIdx = startSeg;
+    var nextIdx = 0;
     var workers = [];
     for (var w = 0; w < 4; w++) {
       workers.push((async function () {
@@ -14500,12 +14451,6 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
     /* 等起播条件（首批分片贴完、画面够 2 秒），不等整集。 */
     await readyPromise;
     if (seq !== this.loadSeq || this.destroyed) return null;
-    /* v76补修：跳段重载后音频重指位（见 _repointAudioReload）——旧的一次性指位
-       在元数据加载前设 currentTime，不触发 seeking、随元数据加载被丢回 0；
-       且 startTime 常落在首个音频帧之前，指到缓冲外 seeking 永不完成。 */
-    if (seekReload && this.audio) {
-      this._repointAudioReload(startTime, seq);
-    }
     if (!this.renderer) this.renderer = new HevcCanvasRenderer(this.canvas);
     this.setState("ready");
     this.startLoops();
@@ -14538,7 +14483,7 @@ H264WasmPlayer.prototype.tryAppendStreaming = function () {
     this._appendedSegs += 1;
   }
   /* 起播条件：已贴 >=1 分片、画面够 2 秒（或已是最后一片）；不等整集。 */
-  if (!this._started && this._appendedSegs > 0 && ((this._maxPts - this._readyBasePts) >= 2 || this._appendIdx >= total)) {
+  if (!this._started && this._appendIdx > 0 && (this._maxPts >= 2 || this._appendIdx >= total)) {
     this._started = true;
     if (this._readyResolve) { var r = this._readyResolve; this._readyResolve = null; this._readyReject = null; r(); }
   }
@@ -14547,7 +14492,7 @@ H264WasmPlayer.prototype.tryAppendStreaming = function () {
     this._allAppended = true;
     this._streamDone = true;
     if (!this.aus.length) {
-      if (!this._seekReload && typeof genDiagSet === "function") genDiagSet("decode", "fail", "解封装失败：没有视频帧");
+      if (typeof genDiagSet === "function") genDiagSet("decode", "fail", "解封装失败：没有视频帧");
       if (!this._started && this._readyReject) { var rj = this._readyReject; this._readyResolve = null; this._readyReject = null; rj(new Error("解封装失败：没有视频帧")); }
       return;
     }
@@ -14563,7 +14508,7 @@ H264WasmPlayer.prototype.tryAppendStreaming = function () {
       this.audioFailed = true;
       if (this.events.onAudio) this.events.onAudio("failed", "这集没有音频轨");
     }
-    if (!this._seekReload && typeof genDiagSet === "function") {
+    if (typeof genDiagSet === "function") {
       genDiagSet("decode", "ok", "H.264 · " + this.aus.length + " 帧 · " + (this._audioFrameCount ? this._audioFrameCount + " 音频帧" : "无音频"));
       genDiagSet("fetchAll", "ok", "已取回 " + total + " 个分片 · " + (this.bytesLoaded / 1048576).toFixed(1) + " MB · 边播边取");
     }
@@ -14595,13 +14540,6 @@ H264WasmPlayer.prototype._appendSegmentStreaming = function (idx, dm) {
     this._audioInitDone = true;
   }
   for (i = 0; i < dm.audio.length; i++) { this._audioPending.push(dm.audio[i]); this._audioFrameCount += 1; }
-  /* v76：跳段重载后音频基数从首个待贴帧的绝对 PTS 重算——fMP4 的 tfdt 是音频在 MSE
-     时间轴上的唯一落点，累计计数从 0 起会把目标处（16 秒）的音频贴到 0 秒处，
-     音频元素在目标处永远等不到数据。只在跳段后第一次贴片时做一次，之后仍累计。 */
-  if (this._audioBaseDirty && this._audioPending.length && this._audioPending[0].ptsSec != null && this._audioInfo) {
-    this._audioBaseSamples = Math.round(this._audioPending[0].ptsSec * this._audioInfo.sampleRate);
-    this._audioBaseDirty = false;
-  }
   if (this._audioInitDone) {
     var CHUNK = 43;
     while (this._audioPending.length >= CHUNK) {
@@ -14622,7 +14560,7 @@ H264WasmPlayer.prototype._appendSegmentStreaming = function (idx, dm) {
       this.pushAudioMediaStreaming(tailMedia);
     }
   }
-  if (!this._seekReload && typeof genDiagSet === "function") {
+  if (typeof genDiagSet === "function") {
     genDiagSet("fetchAll", "run", "边播边取 · " + this._appendedSegs + " / " + this.segmentsTotal + " 分片 · " + (this.bytesLoaded / 1048576).toFixed(1) + " MB");
   }
 };
@@ -14768,7 +14706,6 @@ H264WasmPlayer.prototype.displayTick = function () {
 
 H264WasmPlayer.prototype.play = async function () {
   if (this.destroyed || this.state === "error") return;
-  this._userPaused = false;
   this.clockStart = performance.now();
   this.startLoops();
   if (this.audio && !this.audioFailed && this.audio.paused) this.kickAudio();
@@ -14776,126 +14713,41 @@ H264WasmPlayer.prototype.play = async function () {
 };
 H264WasmPlayer.prototype.pause = function () {
   if (this.destroyed) return;
-  this._userPaused = true;
   this.clockBase = this.clock();
   try { if (this.audio) this.audio.pause(); } catch (e) {}
   if (this.state === "playing") this.setState("paused");
 };
 H264WasmPlayer.prototype.seek = function (seconds) {
-  if (this.destroyed || !this._playlist) return;
+  if (!this.aus.length || this.destroyed) return;
   var target = Math.max(0, Math.min(seconds, this.durationSec || 0));
-  /* v76：快进到已取数据内——原地重定位（旧逻辑，S2 对照 0ms 错误内容）。
-     快进到前沿之外——绝不能原地定位（旧逻辑的 bug：时钟钉在目标、画面播前沿旧内容、
-     音频等不到数据，中间分片取不到就永久卡住）。改走跳段重载：取流从目标分片起重取，
-     目标分片一到即从目标处播。已取区间是 [_readyBasePts, _maxPts]（跳段重载后下界
-     不是 0——重载到 16s 后只有 16-24s 的帧，再往回点 6s 也必须重载，不能原地定位）。 */
-  if (this.aus.length && target >= this._readyBasePts - 0.05 && target <= this._maxPts + 0.05) {
-    var r = findSeekSync(this.ptsSorted, this.displayOrder, this.isSync, this.displayIndexOf, target);
-    if (this.decoderPtr && this.h264Api) { try { this.h264Api.flush(this.decoderPtr); } catch (e) {} }
-    this.frameQueue = [];
-    this.displayCounter = r.displayRank;
-    this.feedIndex = r.syncDecode;
-    this._flushed = false;
-    this.fedDisplayPts = this.displayCounter > 0 ? (this.ptsSorted[this.displayCounter - 1] || 0) : 0;
-    if (this.audio && !this.audioFailed) {
-      try { this.audio.currentTime = target; } catch (e) {}
-    }
-    this.clockBase = target;
-    this.clockStart = performance.now();
-    /* v73：seek 即重定位，缓冲冻住的状态随之清掉（下个 tick 按新位置重判是否还卡）；若在播则恢复音频。 */
-    if (this._buffering) {
-      this._buffering = false;
-      if (this.events.onBuffering) this.events.onBuffering(false);
-      if (this.state === "playing" && this.audio && !this.audioFailed && this.audio.paused) this.kickAudio();
-    }
-    if (this.state === "paused" || this.state === "ready") {
-      var fed = 0;
-      while (this.feedIndex < this.aus.length && fed < 8) {
-        this.feedAu(this.feedIndex);
-        this.feedIndex += 1;
-        fed += 1;
-      }
-      this.displayTick();
-    }
-    return;
+  var r = findSeekSync(this.ptsSorted, this.displayOrder, this.isSync, this.displayIndexOf, target);
+  if (this.decoderPtr && this.h264Api) { try { this.h264Api.flush(this.decoderPtr); } catch (e) {} }
+  this.frameQueue = [];
+  this.displayCounter = r.displayRank;
+  this.feedIndex = r.syncDecode;
+  this._flushed = false;
+  this.fedDisplayPts = this.displayCounter > 0 ? (this.ptsSorted[this.displayCounter - 1] || 0) : 0;
+  if (this.audio && !this.audioFailed) {
+    try { this.audio.currentTime = target; } catch (e) {}
   }
-  var seg = h264SegForTime(this._playlist.segments, target);
-  var self = this;
-  var resume = (this.state === "playing") || this._reloadPlay;
-  this.load(this._m3u8Url, { startSeg: seg.idx, startTime: seg.start, seekReload: true, resumePlaying: resume }).then(function (info) {
-    if (!info || self.destroyed) { self._reloadPlay = false; return; }
-    if (self._reloadPlay && !self._userPaused) { self._reloadPlay = false; self.play(); }
-    else self._reloadPlay = false;
-  }).catch(function () { self._reloadPlay = false; });
+  this.clockBase = target;
+  this.clockStart = performance.now();
+  /* v73：seek 即重定位，缓冲冻住的状态随之清掉（下个 tick 按新位置重判是否还卡）；若在播则恢复音频。 */
+  if (this._buffering) {
+    this._buffering = false;
+    if (this.events.onBuffering) this.events.onBuffering(false);
+    if (this.state === "playing" && this.audio && !this.audioFailed && this.audio.paused) this.kickAudio();
+  }
+  if (this.state === "paused" || this.state === "ready") {
+    var fed = 0;
+    while (this.feedIndex < this.aus.length && fed < 8) {
+      this.feedAu(this.feedIndex);
+      this.feedIndex += 1;
+      fed += 1;
+    }
+    this.displayTick();
+  }
 };
-
-/* v76补修：跳段重载后音频重指位（只走 seekReload 路）。
-   等元数据 + 缓冲就绪后再指一次，指到缓冲区间内（按视频时钟夹取）；
-   指位成功且元素健康（无 error）时清掉误伤的 audioFailed。
-   误伤来源：resetEpisode 的 pause() 会把旧 load 未兑现的 play() 以 AbortError
-   拒掉，kickAudio 的 catch 把任何非 NotAllowedError 都当音频失败——这是旧 play()
-   被新 load 打断的预期结果，不是音频真坏了；不把标志清掉，clock() 永不跟音频走、
-   kickAudio 永不重跑，跳段重载后整集无声。 */
-H264WasmPlayer.prototype._repointAudioReload = function (startTime, seq) {
-  var self = this;
-  var done = false, tries = 0;
-  function onReady() {
-    var a = self.audio;
-    if (a) { a.removeEventListener("loadedmetadata", onReady); a.removeEventListener("canplay", onReady); }
-    tryPoint();
-  }
-  function tryPoint() {
-    if (done || seq !== self.loadSeq || self.destroyed) return;
-    var a = self.audio;
-    if (!a || a.error) return;
-    if (a.readyState < 1 || !a.buffered || !a.buffered.length) {
-      tries += 1;
-      if (tries > 10) return;
-      a.addEventListener("loadedmetadata", onReady);
-      a.addEventListener("canplay", onReady);
-      setTimeout(onReady, 1000);
-      return;
-    }
-    var start = a.buffered.start(0), end = a.buffered.end(a.buffered.length - 1);
-    var now = self.clock();
-    var t = now;
-    if (t < startTime) t = startTime;
-    if (t < start + 0.05) t = start + 0.05;
-    if (t > end - 0.05) t = end - 0.05;
-    if (t < start) t = start;
-    try { a.currentTime = t; } catch (e) { return; }
-    done = true;
-    /* 元素健康（无 error、数据已进缓冲）：清掉被旧 play() AbortError 误伤的标志，
-       clock() 才能跟音频走、kickAudio 才能再跑。 */
-    self.audioFailed = false;
-    if (!self._reloadPlay && self.state !== "playing") {
-      /* 暂停中快进：本轮重载不恢复播出，音频元素须停住（prepareAudioEarly 的
-         kickAudio 不管暂停与否都会 play()），否则 clock() 跟着播出的音频走、
-         画面也跟着走，暂停中快进就变成自动播出。pause() 会把本 load kickAudio
-         的 play() 以 AbortError 拒掉、catch 又把 audioFailed 置真，等拒因落定
-         （setTimeout 宏任务一定在 microtask 的 catch 之后跑）后再清一次。 */
-      try { a.pause(); } catch (e) {}
-      setTimeout(function () {
-        if (seq === self.loadSeq && !self.destroyed && self.audio && !self.audio.error) self.audioFailed = false;
-      }, 0);
-    } else if (self.state === "playing" && a.paused) {
-      self.kickAudio();
-    }
-  }
-  tryPoint();
-};
-
-/* v76：按时间找目标分片（跳段重载用）。返回 {idx, start}：包含 target 的分片序号与该分片起始时间。 */
-function h264SegForTime(segments, target) {
-  var t = 0;
-  for (var i = 0; i < segments.length; i++) {
-    var d = segments[i].duration || 0;
-    if (target < t + d) return { idx: i, start: t };
-    t += d;
-  }
-  var last = segments.length - 1;
-  return { idx: last, start: Math.max(0, t - (segments[last].duration || 0)) };
-}
 H264WasmPlayer.prototype.destroy = function () {
   this.destroyed = true;
   cancelAnimationFrame(this.raf);
