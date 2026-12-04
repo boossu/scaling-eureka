@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 81;
+var PLUGIN_VERSION = 82;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14351,6 +14351,8 @@ H264WasmPlayer.prototype.resetEpisode = function () {
   this._lastShownPts = -1; /* v79：实际渲染帧的 pts，换集清掉 */
   this._pendingAudioSeek = null; /* v80：原地快进音频对位标记（目标点），目标帧显示后释放 */
   this._pendingAudioSeekAt = 0; /* v80：待对位音频 seek 的发起时间（ms，超时兜底用） */
+  this._audioCatchUp = false; /* v82：追赶态，换集清掉 */
+  this._audioCatchUpTarget = null; /* v82：追赶目标，换集清掉 */
   this.segmentsTotal = 0; this.segmentsLoaded = 0; this.bytesLoaded = 0;
   this._segResults = []; this._appendIdx = 0; this._appendedSegs = 0;
   this._audioPending = []; this._audioBaseSamples = 0; this._audioMediaSeq = 1;
@@ -14808,6 +14810,24 @@ H264WasmPlayer.prototype.displayTick = function () {
   } else if (this._pendingAudioSeek != null && performance.now() - this._pendingAudioSeekAt > 3000) {
     this._releaseAudioSeek(this.clock());
     audioReleasedThisTick = true;
+  }
+  /* v82（案卷 id 36）：音频追赶态——缓冲盖住当前画面时钟时，把音频对回画面时钟、
+     清追赶态，音画重新同步；缓冲还没盖住时音频继续在后方播、画面不停，不许把
+     画面拉回落后的音频位置。 */
+  if (this._audioCatchUp && this.audio && !this.audioFailed) {
+    var _ct82 = this.clock();
+    try {
+      var _ab82 = this.audio.buffered, _hit82 = false;
+      if (_ab82) for (var _i82 = 0; _i82 < _ab82.length; _i82++) {
+        if (_ct82 >= _ab82.start(_i82) - 0.05 && _ct82 <= _ab82.end(_i82) + 0.05) { _hit82 = true; break; }
+      }
+      if (_hit82) {
+        if (Math.abs(this.audio.currentTime - _ct82) > 0.5) this.audio.currentTime = _ct82;
+        this._audioCatchUp = false;
+        this._audioCatchUpTarget = null;
+        if (this.state === "playing" && this.audio.paused) this.kickAudio();
+      }
+    } catch (e) {}
   }
   /* v73：缓冲态——在播、首帧已出、整集未贴完、且已贴的 AU 全喂完、帧队列已空，即播到缺口等分片：
      如实报 buffering（界面显示“正在加载…”），分片一到即恢复；绝不静默定住画面。
@@ -15590,7 +15610,13 @@ HevcFallbackPlayer.prototype.clock = function () {
      走、画面定住（实测：分片 2 迟到 10 秒时时钟钉在 2.99，帧队列里 34 帧等不到，
      缓冲检测（队列空）又看不见它）。等数据时回落 performance 时钟，画面播到视频
      前沿再由缓冲检测接手。 */
-  if (this.audio && !this.audioFailed && this.audio.readyState >= 1 && !this.audio.paused && !this._audioWaiting) return this.audio.currentTime;
+  /* v82（案卷 id 36）：音频追赶态（seek 后音频钳到目标之前、缓冲未覆盖目标）时，
+     不许跟落后的 audio.currentTime 走——否则画面被时钟卡在目标帧、直到音频 1x 追上
+     目标才动，缺口大时冻几十秒到几分钟、用户感知为永久卡死；3 秒兜底也救不了
+     （它对到 clock()，而 clock() 本身就是落后的音频时间）。追赶期间画面走
+     performance 时钟（从目标点起播），音频由 displayTick 在缓冲盖住画面时钟时
+     对回画面时钟、清追赶态。 */
+  if (!this._audioCatchUp && this.audio && !this.audioFailed && this.audio.readyState >= 1 && !this.audio.paused && !this._audioWaiting) return this.audio.currentTime;
   if (this.state === "playing") return this.clockBase + ((performance.now() - this.clockStart) / 1000) * this.rate;
   return this.clockBase;
 };
@@ -15962,6 +15988,8 @@ HevcFallbackPlayer.prototype.resetEpisode = function () {
   this._lastShownPts = -1; /* v79：实际渲染帧的 pts，换集清掉 */
   this._pendingAudioSeek = null; /* v80：原地快进音频对位标记（目标点），目标帧显示后释放 */
   this._pendingAudioSeekAt = 0; /* v80：待对位音频 seek 的发起时间（ms，超时兜底用） */
+  this._audioCatchUp = false; /* v82：追赶态，换集清掉 */
+  this._audioCatchUpTarget = null; /* v82：追赶目标，换集清掉 */
   this.suppressedWarned = false;
   /* v33：音频元素全程复用（QQ 音乐模式，用户 2026-11-29 10:40 纠正：
      “点击下一集也是用音频元素复用”）——自动续播、手动下一集、手动选集
@@ -16322,6 +16350,24 @@ HevcFallbackPlayer.prototype.displayTick = function () {
   } else if (this._pendingAudioSeek != null && performance.now() - this._pendingAudioSeekAt > 3000) {
     this._releaseAudioSeek(this.clock());
   }
+  /* v82（案卷 id 36）：音频追赶态——缓冲盖住当前画面时钟时，把音频对回画面时钟、
+     清追赶态，音画重新同步；缓冲还没盖住时音频继续在后方播、画面不停，不许把
+     画面拉回落后的音频位置。 */
+  if (this._audioCatchUp && this.audio && !this.audioFailed) {
+    var _ct82 = this.clock();
+    try {
+      var _ab82 = this.audio.buffered, _hit82 = false;
+      if (_ab82) for (var _i82 = 0; _i82 < _ab82.length; _i82++) {
+        if (_ct82 >= _ab82.start(_i82) - 0.05 && _ct82 <= _ab82.end(_i82) + 0.05) { _hit82 = true; break; }
+      }
+      if (_hit82) {
+        if (Math.abs(this.audio.currentTime - _ct82) > 0.5) this.audio.currentTime = _ct82;
+        this._audioCatchUp = false;
+        this._audioCatchUpTarget = null;
+        if (this.state === "playing" && this.audio.paused) this.kickAudio();
+      }
+    } catch (e) {}
+  }
   if (this.events.onTime) this.events.onTime(t, this.durationSec);
   /* v14：流式下 feedIndex 追上 samples.length 只是“已下部分播完了”；
      须等 streamComplete（整集下完）才算播完，否则播一半就跳下一集。 */
@@ -16391,8 +16437,10 @@ HevcFallbackPlayer.prototype.seek = function (seconds) {
 };
 /* v80：快进音频对位释放（案卷 id 32，H264 与回落共用，见 H264 构造尾的借用表）——
    音频对到画面位置 pts，夹到含该点的缓冲区间内；在播则续播，暂停则只对位。
-   缓冲末端落后时取含该点区间的最近边界（画面跟音频走，会等音频追上来自洽），
-   绝不把音频指到缓冲外再被 MSE 钳回旧位置。 */
+   缓冲末端落后时取含该点区间的最近边界，绝不把音频指到缓冲外再被 MSE 钳回旧位置。
+   v82（案卷 id 36）：v80 括号里的“画面跟音频走，会等音频追上来自洽”是冻住的根因——
+   音频钳到目标之前时 clock() 跟落后音频走，画面卡在目标帧直到音频 1x 追上目标；
+   改成记追赶态、时钟走 performance，音频由 displayTick 对回画面时钟。 */
 HevcFallbackPlayer.prototype._releaseAudioSeek = function (pts) {
   var target = this._pendingAudioSeek;
   this._pendingAudioSeek = null;
@@ -16419,6 +16467,16 @@ HevcFallbackPlayer.prototype._releaseAudioSeek = function (pts) {
     }
     if (Number.isFinite(t) && t >= 0) a.currentTime = t;
   } catch (e) {}
+  /* v82（案卷 id 36）：音频钳到目标之前（缓冲未覆盖目标）时记追赶态——时钟改走
+     performance，画面不等音频 1x 追上来；钳到目标上（|t-pts|<=0.5）时清追赶态，
+     恢复正常跟音频走。 */
+  if (Number.isFinite(t) && t < pts - 0.5) {
+    this._audioCatchUp = true;
+    this._audioCatchUpTarget = pts;
+  } else {
+    this._audioCatchUp = false;
+    this._audioCatchUpTarget = null;
+  }
   if (this.state === "playing" && this.audio.paused) this.kickAudio();
 };
 HevcFallbackPlayer.prototype.setVolume = function (v) { if (this.audio) this.audio.volume = Math.max(0, Math.min(1, v)); };
