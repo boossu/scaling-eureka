@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 86;
+var PLUGIN_VERSION = 87;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14254,7 +14254,60 @@ Object.defineProperty(H264WasmPlayer.prototype, "currentState", { get: function 
 /* 直连取字节；失败回落壳子 NativeFetch 桥（Latin-1 无损往返，v69 同款校验）。
    注意：桥是同步调用（nf.fetch 直接返回整段字节），会阻塞 JS 主线程直到 OkHttp 取完；
    fetchBytes 在起播后不许调它（见 v75），否则播中取流冻住整个界面。 */
+/* v87: Async bridge (shell v510 fetchAsync) -- multi-threaded fetch goes through it,
+   main thread never blocks.
+   Contract (case id 37 ledger event 416, exact version): window.NativeFetch.fetchAsync(url,
+   optionsJson, callbackId) returns void immediately; fetch runs on a background thread;
+   on completion it calls window.__hikerFetchAsyncResult(callbackId, payloadJson),
+   payload: {"ok":true,"status":<int>,"body":"<same text as sync fetch>"}
+   or {"ok":false,"status":<int>,"error":"..."}. Callback fires once; it may never fire if
+   the page is gone / bridge cancelled / any step fails, so JS keeps a 15s timeout
+   (same calibre as v78 direct-fetch timeout) and ignores late callbacks by callbackId.
+   fetchAsync exists only on shell v510 -- always check typeof first; old shells
+   keep the original sync bridge path. */
+var _hikerAsyncPending = {}; /* callbackId -> {resolve, reject, timer} */
+var _hikerAsyncSeq = 0;
+if (typeof window !== "undefined" && !window.__hikerFetchAsyncResult) {
+  window.__hikerFetchAsyncResult = function (callbackId, payload) {
+    var p = _hikerAsyncPending[callbackId];
+    if (!p) return; /* already deleted after timeout: late callback ignored */
+    delete _hikerAsyncPending[callbackId];
+    clearTimeout(p.timer);
+    var obj = payload;
+    if (typeof obj === "string") {
+      try { obj = JSON.parse(obj); } catch (e) { p.reject(new Error("bridge reply is not JSON")); return; }
+    }
+    if (obj && obj.ok && (!obj.status || obj.status === 200 || obj.status === 206)) p.resolve(obj.body);
+    else p.reject(new Error((obj && obj.error) || ("bridge HTTP " + ((obj && obj.status) || 0))));
+  };
+}
+function hikerHasFetchAsync() {
+  var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
+  return !!(nf && typeof nf.fetchAsync === "function");
+}
+function hikerFetchAsyncText(url, optionsJson) {
+  return new Promise(function (resolve, reject) {
+    var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
+    if (!nf || typeof nf.fetchAsync !== "function") { reject(new Error("no async bridge")); return; }
+    var callbackId = "fa" + (++_hikerAsyncSeq) + "_" + Date.now();
+    var timer = setTimeout(function () {
+      if (_hikerAsyncPending[callbackId]) { delete _hikerAsyncPending[callbackId]; reject(new Error("fetch timeout (15s no response)")); }
+    }, 15000);
+    _hikerAsyncPending[callbackId] = { resolve: resolve, reject: reject, timer: timer };
+    try { nf.fetchAsync(url, optionsJson, callbackId); }
+    catch (e) { delete _hikerAsyncPending[callbackId]; clearTimeout(timer); reject(e); }
+  });
+}
 H264WasmPlayer.prototype.fetchBytesBridge = function (url) {
+  /* v87: async bridge first (background-thread fetch, main thread unblocked,
+     several calls can run concurrently); old shell without fetchAsync keeps the
+     original sync bridge path (v69 Latin-1 round trip). */
+  if (hikerHasFetchAsync()) {
+    return hikerFetchAsyncText(url, JSON.stringify({ encoding: "ISO-8859-1" })).then(function (text) {
+      if (typeof text !== "string" || !text.length || text.indexOf("\ufffd") >= 0) throw new Error("bridge returned empty or non-Latin-1");
+      return h264Latin1ToBytes(text);
+    });
+  }
   return new Promise(function (resolve, reject) {
     setTimeout(function () {
       var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
@@ -14312,6 +14365,13 @@ H264WasmPlayer.prototype.fetchBytes = function (url, segIdx, signal) {
        卡住贴片指针的那一个分片（segIdx === _appendIdx），预取的分片不许用桥。
        不在关键路径上的直连失败只重试直连（异步、不冻界面），播到缺口如实显示“正在加载…”。
        segIdx 不传时（非分片调用）沿用旧行为。 */
+    /* v87: the async bridge takes no main-thread time, so the v75 "critical path only"
+       restriction applies to the SYNC bridge only -- with fetchAsync any segment
+       (before/after start, pointer or prefetch, seek reload) may use the async bridge,
+       fetching concurrently on several workers; old shells without fetchAsync still
+       obey the v75 two gates (no bridge after start, no bridge for non-pointer segments)
+       and _bridgeBarred (no sync bridge during seek reload). */
+    if (hikerHasFetchAsync()) return self.fetchBytesBridge(url).catch(function () { throw e; });
     if (self._started || self._bridgeBarred) throw e;
     if (typeof segIdx === "number" && segIdx !== self._appendIdx) throw e;
     return self.fetchBytesBridge(url).catch(function () { throw e; });
@@ -14354,6 +14414,9 @@ H264WasmPlayer.prototype.resetEpisode = function () {
   this.segmentsTotal = 0; this.segmentsLoaded = 0; this.bytesLoaded = 0;
   this._segResults = []; this._appendIdx = 0; this._appendedSegs = 0;
   this._audioPending = []; this._audioBaseSamples = 0; this._audioMediaSeq = 1;
+  this._audioBasePts = null; /* v87: audio timeline origin (absolute PTS, see _audioBaseDirty) */
+  this._audioBaseSeekDone = false; /* v87b：音频基数指位未做（见 displayTick） */
+  this._startedSegs = 0; /* v87b 诊断：门开瞬间已贴分片数 */
   this._audioInitDone = false; this._audioInfo = null; this._audioFrameCount = 0;
   this._allAppended = false; this._streamDone = false; this._started = false;
   this._fetchError = null; this._maxPts = 0;
@@ -14420,7 +14483,15 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
   this._bridgeBarred = seekReload;
   this._readyBasePts = startTime;
   this._reloadPlay = !!opts.resumePlaying;
-  this._audioBaseDirty = startSeg > 0;
+  /* v87: re-base the audio base from the first audio frame's absolute PTS on a fresh
+     start too (case id 38 root cause) -- it used to re-base only after a seek reload
+     (startSeg > 0), so on a fresh start tfdt counted from 0, the audio timeline was
+     0-based while video PTS is absolute TS time (t27 first frame 1.433s): the first
+     frame had to wait for the 0-based clock to climb to 1.433, and _releaseAudioSeek /
+     buffering-resume pointed audio by absolute frame pts onto a 0-based audio timeline,
+     i.e. at the wrong content. Re-based on fresh start, audio and video share one
+     absolute timeline, same as the seek path. */
+  this._audioBaseDirty = true;
   if (startTime) this.clockBase = startTime;
   var diagPhase = "fetch";
   try {
@@ -14466,6 +14537,7 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
     this._appendedSegs = 0;
     this._audioPending = [];
     this._audioBaseSamples = 0;
+    this._audioBasePts = null; /* v87: cleared together with _audioBaseSamples, re-based by the first audio frame */
     this._audioMediaSeq = 1;
     this._audioInitDone = false;
     this._audioInfo = null;
@@ -14583,11 +14655,30 @@ H264WasmPlayer.prototype.tryAppendStreaming = function () {
     this._appendSegmentStreaming(this._appendIdx, dm);
     this._appendIdx += 1;
     this._appendedSegs += 1;
-  }
-  /* 起播条件：已贴 >=1 分片、画面够 2 秒（或已是最后一片）；不等整集。 */
-  if (!this._started && this._appendedSegs > 0 && ((this._maxPts - this._readyBasePts) >= 2 || this._appendIdx >= total)) {
-    this._started = true;
-    if (this._readyResolve) { var r = this._readyResolve; this._readyResolve = null; this._readyReject = null; r(); }
+    /* v87b：每贴一片即判起播门（不在整批贴完后才判）——并发取流下多片常同时就绪，
+       批后判会把已到的第 2 片也算进“起播前已取”，门限虚高；门一开即起播，不多等。 */
+    if (!this._started) {
+      /* 起播条件：已贴 >=1 分片、画面够 1 秒（v87：用户令 1-2 秒即播，阈值不许高于 2 秒；
+         自首帧起算——旧式“_maxPts - _readyBasePts”自 0 起算，TS 基数（t27 首帧 1.433s）
+         被算进“已取秒数”，门限虚高；不等整集。跳段重载沿用旧式（自跳段点起够 2 秒）。 */
+      var firstPts = this.ptsSorted.length ? this.ptsSorted[0] : this._readyBasePts;
+      var enough = this._seekReload ? ((this._maxPts - this._readyBasePts) >= 2)
+                                     : ((this._maxPts - firstPts) >= 1);
+      if (this._appendedSegs > 0 && (enough || this._appendIdx >= total)) {
+        this._started = true;
+        this._startedSegs = this._appendedSegs; /* v87b 诊断：门开瞬间已贴分片数（并发下首帧采样常已多贴一片） */
+        /* v87：时钟对到首帧绝对 PTS（案卷 id 38 根因）——视频 PTS 是 TS 绝对时间
+           （t27 首帧 1.433s），时钟却从 0 起，首帧须等时钟爬到 1.433 才出，期间
+           解码队列积压 71 帧、取流多跑 4-5 分片（复现 R1-R3）。起播即把时钟基点对到首帧，
+           首帧随解码立即出；音频基数同为绝对 PTS（_audioBaseDirty 首集亦重算），
+           clock() 切到音频时不回跳。只对首播；跳段重载时钟已在 startTime，不动。 */
+        if (!this._seekReload && this.ptsSorted.length) {
+          this.clockBase = this.ptsSorted[0];
+          this.clockStart = performance.now();
+        }
+        if (this._readyResolve) { var r = this._readyResolve; this._readyResolve = null; this._readyReject = null; r(); }
+      }
+    }
   }
   /* 全部贴完：收尾（音频尾段 + endOfStream、诊断如实记 ok）。 */
   if (this._appendIdx >= total && !this._allAppended) {
@@ -14647,6 +14738,7 @@ H264WasmPlayer.prototype._appendSegmentStreaming = function (idx, dm) {
      音频元素在目标处永远等不到数据。只在跳段后第一次贴片时做一次，之后仍累计。 */
   if (this._audioBaseDirty && this._audioPending.length && this._audioPending[0].ptsSec != null && this._audioInfo) {
     this._audioBaseSamples = Math.round(this._audioPending[0].ptsSec * this._audioInfo.sampleRate);
+    this._audioBasePts = this._audioPending[0].ptsSec; /* v87: record the audio timeline origin for clock alignment / progress conversion */
     this._audioBaseDirty = false;
   }
   if (this._audioInitDone) {
@@ -14762,6 +14854,22 @@ H264WasmPlayer.prototype.displayTick = function () {
   this.raf = requestAnimationFrame(function () { self.displayTick(); });
   if (this.state !== "playing" && this.state !== "paused" && this.state !== "ready") return;
   var t = this.clock();
+  /* v87b：音频显式指到时间轴起点——首集音频 tfdt 是绝对 PTS（_audioBasePts，t27 为 1.433），
+     元素 currentTime 却从 0 起；Chrome 不总在数据到后自动跳到缓冲起点（t27 实测：
+     缓冲已起于 1.433，元素仍等在 0 处无声，首帧后 3 秒 audioCt 仍为 0）。数据一到缓冲
+     即把 currentTime 指到基数，只做一次；缓冲未含基数则下 tick 再试。只对首播；
+     跳段重载由 _repointAudioReload 指位，不动。 */
+  if (!this._seekReload && !this._audioBaseSeekDone && this._audioBasePts != null && this.audio && !this.audioFailed &&
+      this.audio.buffered && this.audio.buffered.length) {
+    var _ab = this._audioBasePts, _found = false, _bi = 0;
+    for (_bi = 0; _bi < this.audio.buffered.length; _bi++) {
+      if (_ab >= this.audio.buffered.start(_bi) - 0.05 && _ab <= this.audio.buffered.end(_bi) + 0.05) { _found = true; break; }
+    }
+    if (_found) {
+      if (this.audio.currentTime < _ab - 0.05) { try { this.audio.currentTime = _ab; } catch (e) {} }
+      this._audioBaseSeekDone = true;
+    }
+  }
   var frame = null, framePts = -1, clearedTarget = false;
   for (;;) {
     var head = this.frameQueue[0];
@@ -14836,9 +14944,15 @@ H264WasmPlayer.prototype.displayTick = function () {
     this._buffering = false;
     if (this.events.onBuffering) this.events.onBuffering(false);
   }
-  if (this.events.onTime) this.events.onTime(t, this.durationSec);
+  /* v87: onTime / end-of-episode in content time -- the clock now sits on absolute PTS
+     (t includes the base), while progress / duration are content seconds; without
+     conversion the progress bar would start at 0.5% and the no-audio end check would
+     fire ~1.4s early. Base is _audioBasePts (old behaviour when there is no audio). */
+  var contentT = (this._audioBasePts != null) ? Math.max(0, t - this._audioBasePts) : t;
+  var endT = (this._audioBasePts != null) ? (this.durationSec + this._audioBasePts) : this.durationSec;
+  if (this.events.onTime) this.events.onTime(contentT, this.durationSec);
   if (this.audioFailed && this.feedIndex >= this.aus.length && this.frameQueue.length === 0 &&
-      this.durationSec > 0 && t >= this.durationSec - 0.05) this.handleEnded();
+      this.durationSec > 0 && t >= endT - 0.05) this.handleEnded();
 };
 
 H264WasmPlayer.prototype.play = async function () {
