@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 78;
+var PLUGIN_VERSION = 79;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14347,6 +14347,8 @@ H264WasmPlayer.prototype.resetEpisode = function () {
   this.frameQueue = []; this.firstFrameShown = false;
   this.clockBase = 0; this.clockStart = performance.now();
   this._flushed = false;
+  this._seekTargetPts = null; /* v79：原地快进丢同步点旧帧的标记，换集清掉 */
+  this._lastShownPts = -1; /* v79：实际渲染帧的 pts，换集清掉 */
   this.segmentsTotal = 0; this.segmentsLoaded = 0; this.bytesLoaded = 0;
   this._segResults = []; this._appendIdx = 0; this._appendedSegs = 0;
   this._audioPending = []; this._audioBaseSamples = 0; this._audioMediaSeq = 1;
@@ -14716,7 +14718,10 @@ H264WasmPlayer.prototype.startLoops = function () {
 H264WasmPlayer.prototype.decodeLoop = async function () {
   while (!this.destroyed) {
     if ((this.state === "playing" || this.state === "ready") && this.decoderPtr && this.feedIndex < this.aus.length) {
-      var targetPts = this.clock() + 1.5;
+      /* v79：解码前瞻 1.5s→3s（案卷 id 31）——已解码缓冲只 0.2–0.8s，
+         取流/解码一抖动就欠载卡顿；前瞻放深，解码跑得快时缓冲能垫到 3s。
+         帧队列上限仍是 90（30fps 下约 3s），内存上限不变。 */
+      var targetPts = this.clock() + 3;
       var fed = 0;
       while (this.feedIndex < this.aus.length && this.fedDisplayPts < targetPts && fed < 3 && this.frameQueue.length < 90) {
         this.feedAu(this.feedIndex);
@@ -14737,12 +14742,19 @@ H264WasmPlayer.prototype.displayTick = function () {
   this.raf = requestAnimationFrame(function () { self.displayTick(); });
   if (this.state !== "playing" && this.state !== "paused" && this.state !== "ready") return;
   var t = this.clock();
-  var frame = null;
+  var frame = null, framePts = -1;
   for (;;) {
     var head = this.frameQueue[0];
     if (!head || head.pts > t) break;
     this.frameQueue.shift();
+    /* v79：原地快进后不播同步点起的旧帧（案卷 id 31）——displayCounter 指回
+       同步帧，画面会落后音频达关键帧间隔（S3a 复现：首帧 1538ms、画面落后
+       ~1.7s）。目标点之前的帧只解码（做参考）不显示，目标帧一到即显示；
+       标记随即清掉。0.05s 容差防帧边界抖动。 */
+    if (this._seekTargetPts != null && head.pts < this._seekTargetPts - 0.05) continue;
+    if (this._seekTargetPts != null) this._seekTargetPts = null;
     frame = head.frame;
+    framePts = head.pts;
   }
   if (frame && this.renderer) {
     try {
@@ -14758,6 +14770,10 @@ H264WasmPlayer.prototype.displayTick = function () {
       if (this.events.onError) this.events.onError(msg);
       return;
     }
+    /* v79：记实际渲染帧的 pts（案卷 id 31）——displayCounter 是解码进度，
+       不是画面；_lastShownPts 才是用户看到的画面位置，诊断/探针用它判
+       快进后是否播了同步点旧帧。 */
+    this._lastShownPts = framePts;
     if (!this.firstFrameShown) {
       this.firstFrameShown = true;
       if (this.events.onFirstFrame) this.events.onFirstFrame({ width: frame.width, height: frame.height, duration: this.durationSec });
@@ -14822,6 +14838,9 @@ H264WasmPlayer.prototype.seek = function (seconds) {
     this.feedIndex = r.syncDecode;
     this._flushed = false;
     this.fedDisplayPts = this.displayCounter > 0 ? (this.ptsSorted[this.displayCounter - 1] || 0) : 0;
+    /* v79：原地快进记目标点（案卷 id 31）——displayCounter 指回同步帧，
+       displayTick 丢掉目标点之前的旧帧，不播同步点起的追赶画面。 */
+    this._seekTargetPts = target;
     if (this.audio && !this.audioFailed) {
       try { this.audio.currentTime = target; } catch (e) {}
     }
@@ -14959,8 +14978,9 @@ function getH264Player() {
 }
 
 function startH264Wasm(url, token) {
-  /* 切到 H264 路时停掉 HEVC 回落（它的音频元素否则继续出声）。 */
-  if (player.fallback) { try { player.fallback.destroy(); } catch (e) {} player.fallback = null; }
+  /* v79：切到 H264 路时停掉所有旧后端（案卷 id 31）——只停回落不够，
+     原生 video 也会继续出声（S2b 复现）。 */
+  stopAllPlayers();
   var h264 = getH264Player();
   if (!h264) return Promise.resolve();
   /* v71：m3u8 走 WASM——第 ⑤ 步 WASM 解码器开始加载（完成记在 load 里 getH264Decoder 之后）。 */
@@ -15877,6 +15897,8 @@ HevcFallbackPlayer.prototype.resetEpisode = function () {
   this.feedIndex = 0; this.displayCounter = 0; this.fedDisplayPts = 0;
   this.frameQueue = []; this.firstFrameShown = false;
   this.clockBase = 0; this.clockStart = performance.now();
+  this._seekTargetPts = null; /* v79：原地快进丢同步点旧帧的标记，换集清掉 */
+  this._lastShownPts = -1; /* v79：实际渲染帧的 pts，换集清掉 */
   this.suppressedWarned = false;
   /* v33：音频元素全程复用（QQ 音乐模式，用户 2026-11-29 10:40 纠正：
      “点击下一集也是用音频元素复用”）——自动续播、手动下一集、手动选集
@@ -16171,7 +16193,10 @@ HevcFallbackPlayer.prototype.startLoops = function () {
 HevcFallbackPlayer.prototype.decodeLoop = async function () {
   while (!this.destroyed) {
     if ((this.state === "playing" || this.state === "ready") && this.decoder && this.feedIndex < this.samples.length) {
-      var targetPts = this.clock() + 1.5;
+      /* v79：解码前瞻 1.5s→3s（案卷 id 31）——已解码缓冲只 0.2–0.8s，
+         取流/解码一抖动就欠载卡顿；前瞻放深，解码跑得快时缓冲能垫到 3s。
+         帧队列上限仍是 90（30fps 下约 3s），内存上限不变。 */
+      var targetPts = this.clock() + 3;
       var fed = 0;
       while (this.feedIndex < this.samples.length && this.fedDisplayPts < targetPts && fed < 3 && this.frameQueue.length < 90) {
         this.feedSample(this.feedIndex);
@@ -16197,12 +16222,18 @@ HevcFallbackPlayer.prototype.displayTick = function () {
   this.raf = requestAnimationFrame(function () { self.displayTick(); });
   if (this.state !== "playing" && this.state !== "paused" && this.state !== "ready") return;
   var t = this.clock();
-  var frame = null;
+  var frame = null, framePts = -1;
   for (;;) {
     var head = this.frameQueue[0];
     if (!head || head.pts > t) break;
     this.frameQueue.shift();
+    /* v79：原地快进后不播同步点起的旧帧（案卷 id 31）——displayCounter 指回
+       同步帧，画面会落后音频达关键帧间隔。目标点之前的帧只解码（做参考）
+       不显示，目标帧一到即显示；标记随即清掉。0.05s 容差防帧边界抖动。 */
+    if (this._seekTargetPts != null && head.pts < this._seekTargetPts - 0.05) continue;
+    if (this._seekTargetPts != null) this._seekTargetPts = null;
     frame = head.frame;
+    framePts = head.pts;
   }
   if (frame && this.renderer) {
     try { this.renderer.render(frame); }
@@ -16212,6 +16243,10 @@ HevcFallbackPlayer.prototype.displayTick = function () {
       if (this.events.onError) this.events.onError(msg);
       return;
     }
+    /* v79：记实际渲染帧的 pts（案卷 id 31）——displayCounter 是解码进度，
+       不是画面；_lastShownPts 才是用户看到的画面位置，诊断/探针用它判
+       快进后是否播了同步点旧帧。 */
+    this._lastShownPts = framePts;
     if (!this.firstFrameShown) {
       this.firstFrameShown = true;
       if (this.events.onFirstFrame) this.events.onFirstFrame({ width: frame.width, height: frame.height, duration: this.durationSec });
@@ -16254,6 +16289,9 @@ HevcFallbackPlayer.prototype.seek = function (seconds) {
   this.displayCounter = r.displayRank;
   this.feedIndex = r.syncDecode;
   this.fedDisplayPts = this.displayCounter > 0 ? (this.ptsSorted[this.displayCounter - 1] || 0) : 0;
+  /* v79：原地快进记目标点（案卷 id 31）——displayCounter 指回同步帧，
+     displayTick 丢掉目标点之前的旧帧，不播同步点起的追赶画面。 */
+  this._seekTargetPts = target;
   if (this.paramSets && this.decoder) this.decoder.feed(this.paramSets);
   if (this.audio && !this.audioFailed) {
     try { this.audio.currentTime = target; } catch (e) {}
@@ -17132,10 +17170,24 @@ function getFallbackPlayer() {
   return player.fallback;
 }
 
+/* v79：切源/切集先停掉所有后端（案卷 id 31）——旧播放器不退出是卡顿与
+   声音没跟上的根因：loadNative 只停 H264 不停回落、startFallback/
+   startH264Wasm 只停对方不停原生 video、红果路也不停 WASM 回落。
+   旧播放器并行解码抢 CPU、旧音频继续出声，新播就卡、声音错位。
+   停谁：回落 destroy、H264 destroy、原生 video pause。红果流式会话
+   由 hgLoadCurrentEpisode 自己的 hgStopStream() 停，这里不动。 */
+function stopAllPlayers() {
+  if (player.fallback) { try { player.fallback.destroy(); } catch (e) {} player.fallback = null; }
+  if (player.h264) { try { player.h264.destroy(); } catch (e) {} player.h264 = null; }
+  var _nv = $("nativeVideo");
+  if (_nv && !_nv.paused) { try { _nv.pause(); } catch (e) {} }
+}
+
 function startFallback(srcs, token) {
   if (srcs && srcs.some(function (u) { return cmsIsHlsUrl(u); })) return Promise.resolve();
-  /* v71：切到 HEVC 回落时停掉 H264 播放器（它的音频元素否则继续出声）。 */
-  if (player.h264) { try { player.h264.destroy(); } catch (e) {} player.h264 = null; }
+  /* v79：切到 HEVC 回落时停掉所有旧后端（案卷 id 31）——只停 H264 不够，
+     原生 video 也会继续出声（S2c 复现）。 */
+  stopAllPlayers();
   var fb = getFallbackPlayer();
   if (!fb) return Promise.resolve();
   /* v70：通用诊断第 ⑤ 步——WASM 解码器开始加载（完成记在 fb.load 里 getHevcDecoder 之后）。 */
@@ -17195,9 +17247,10 @@ function nativeKickPlay(video) {
 /* v71：kickNativeWhenReady（v41 HLS 专用的“有数据才起播”）已随 HLS 路删除；
    红果 MSE 自己的“有数据才起播”在 hgMse 里，不动。mp4 直链仍走立即起播。 */
 function loadNative() {
-  /* v71：切原生时停掉 H264 播放器（它的音频元素否则继续出声）；HEVC 回落不动
-     （它的音频已在 load() 的 resetEpisode 里停住，沿用旧行为）。 */
-  if (player.h264) { try { player.h264.destroy(); } catch (e) {} player.h264 = null; }
+  /* v79：切原生时停掉所有旧后端（案卷 id 31）——v71 的注释是错的：回落的
+     resetEpisode 只在回落自己的 load() 里跑，切原生时根本不跑，回落一直
+     解码出声（S2a 复现：旧回落 feedIndex 还在涨、旧音频还在走）。 */
+  stopAllPlayers();
   var E = playerEls();
   var v = E.video;
   v.src = player.sources[player.srcIdx] || "";
@@ -24019,6 +24072,10 @@ function hgLoadCurrentEpisode(token) {
   }
   /* v14：先停掉上一集的流式会话（不留后台下载），再取流。 */
   hgStopStream();
+  /* v79：红果路也要停掉 WASM 回落/H264 与原生 video（案卷 id 31）——
+     否则切到红果后旧 WASM 播放器还在解码出声；切出红果时 hgStopStream
+     只停流式会话，旧 MSE video 也在继续播。 */
+  stopAllPlayers();
   /* v64：诊断面板重跑（八步全置 pending），每步状态进面板。 */
   hgDiagReset();
   hgDiagSet("register", "run", "取设备身份…");
