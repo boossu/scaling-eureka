@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 79;
+var PLUGIN_VERSION = 80;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14239,7 +14239,7 @@ function H264WasmPlayer(canvas, events) {
   if (!H264WasmPlayer._borrowed) {
     H264WasmPlayer._borrowed = true;
     var _hp = HevcFallbackPlayer.prototype;
-    var _m = ["setState", "clock", "prepareAudioEarly", "attachAudioSegments", "appendNextAudioSegment", "kickAudio", "setVolume", "setMuted", "setRate", "resumeAudio", "handleEnded"];
+    var _m = ["setState", "clock", "prepareAudioEarly", "attachAudioSegments", "appendNextAudioSegment", "kickAudio", "setVolume", "setMuted", "setRate", "resumeAudio", "handleEnded", "_releaseAudioSeek"];
     for (var _i = 0; _i < _m.length; _i++) H264WasmPlayer.prototype[_m[_i]] = _hp[_m[_i]];
   }
 }
@@ -14349,6 +14349,8 @@ H264WasmPlayer.prototype.resetEpisode = function () {
   this._flushed = false;
   this._seekTargetPts = null; /* v79：原地快进丢同步点旧帧的标记，换集清掉 */
   this._lastShownPts = -1; /* v79：实际渲染帧的 pts，换集清掉 */
+  this._pendingAudioSeek = null; /* v80：原地快进音频对位标记（目标点），目标帧显示后释放 */
+  this._pendingAudioSeekAt = 0; /* v80：待对位音频 seek 的发起时间（ms，超时兜底用） */
   this.segmentsTotal = 0; this.segmentsLoaded = 0; this.bytesLoaded = 0;
   this._segResults = []; this._appendIdx = 0; this._appendedSegs = 0;
   this._audioPending = []; this._audioBaseSamples = 0; this._audioMediaSeq = 1;
@@ -14396,6 +14398,24 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
   this.setState("loading");
   this.resetEpisode();
   this.prepareAudioEarly();
+  /* v80：跳段重载时先停住音频（案卷 id 32）——prepareAudioEarly 末尾 kickAudio
+     会在新 MediaSource 就绪前把旧数据续播起来（旧队列还在往旧 SourceBuffer
+     里贴），_repointAudioReload 随后按过期缓冲指位、音频落在旧数据末端，
+     画面（新段已解出）被跟音频走的时钟卡住。停住等重指位完成后再由它 kick。
+     play() 拒掉的 AbortError 误伤 audioFailed 由下面 setTimeout-0 清掉（不再只依赖
+     _repointAudioReload 成功——挂起分片时指位永不成功，v76 同款注释原意已不成立）。 */
+  if (seekReload && this.audio) {
+    try { this.audio.pause(); } catch (e) {}
+    /* v80补：pause 会把本 load kickAudio 的 play() 以 AbortError 拒掉、catch 又把
+       audioFailed 置真；挂起分片时重指位永不成功、毒就一直留着，displayTick 的
+       audioFailed 完结判断会在时钟走到片尾时把播放器判成 ended（v78 挂起回归
+       H1/H3 实测 state=ended）。等拒因落定（setTimeout 宏任务一定在 microtask
+       的 catch 之后跑）后再清一次（与 _repointAudioReload 暂停分支同款）。 */
+    var _self80 = self, _seq80 = seq;
+    setTimeout(function () {
+      if (_seq80 === _self80.loadSeq && !_self80.destroyed && _self80.audio && !_self80.audio.error) _self80.audioFailed = false;
+    }, 0);
+  }
   this._seekReload = seekReload;
   this._bridgeBarred = seekReload;
   this._readyBasePts = startTime;
@@ -14742,7 +14762,7 @@ H264WasmPlayer.prototype.displayTick = function () {
   this.raf = requestAnimationFrame(function () { self.displayTick(); });
   if (this.state !== "playing" && this.state !== "paused" && this.state !== "ready") return;
   var t = this.clock();
-  var frame = null, framePts = -1;
+  var frame = null, framePts = -1, clearedTarget = false;
   for (;;) {
     var head = this.frameQueue[0];
     if (!head || head.pts > t) break;
@@ -14752,7 +14772,7 @@ H264WasmPlayer.prototype.displayTick = function () {
        ~1.7s）。目标点之前的帧只解码（做参考）不显示，目标帧一到即显示；
        标记随即清掉。0.05s 容差防帧边界抖动。 */
     if (this._seekTargetPts != null && head.pts < this._seekTargetPts - 0.05) continue;
-    if (this._seekTargetPts != null) this._seekTargetPts = null;
+    if (this._seekTargetPts != null) { this._seekTargetPts = null; clearedTarget = true; }
     frame = head.frame;
     framePts = head.pts;
   }
@@ -14779,6 +14799,16 @@ H264WasmPlayer.prototype.displayTick = function () {
       if (this.events.onFirstFrame) this.events.onFirstFrame({ width: frame.width, height: frame.height, duration: this.durationSec });
     }
   }
+  /* v80：原地快进音频对位释放（案卷 id 32）——首个目标帧一显示，音频对到
+     该帧 pts 再续播；3 秒仍未显示则兜底对到当前时钟（防永久静音）。 */
+  var audioReleasedThisTick = false;
+  if (clearedTarget && frame && this._pendingAudioSeek != null) {
+    this._releaseAudioSeek(framePts);
+    audioReleasedThisTick = true;
+  } else if (this._pendingAudioSeek != null && performance.now() - this._pendingAudioSeekAt > 3000) {
+    this._releaseAudioSeek(this.clock());
+    audioReleasedThisTick = true;
+  }
   /* v73：缓冲态——在播、首帧已出、整集未贴完、且已贴的 AU 全喂完、帧队列已空，即播到缺口等分片：
      如实报 buffering（界面显示“正在加载…”），分片一到即恢复；绝不静默定住画面。
      缓冲时冻住视频时钟并停住音频（不断流、不跳内容、不丢音画同步），恢复时从断点续播。 */
@@ -14791,9 +14821,13 @@ H264WasmPlayer.prototype.displayTick = function () {
         if (this.audio && !this.audio.paused) { try { this.audio.pause(); } catch (e) {} }
       } else {
         this.clockBase = this._freezeBase; this.clockStart = performance.now();
-        /* 音频也回到断点（它停在缓冲耗尽处，比视频时钟略早），再续播，音画不错位。 */
-        if (this.audio && !this.audioFailed) { try { this.audio.currentTime = this._freezeBase; } catch (e) {} }
-        if (this.audio && !this.audioFailed && this.audio.paused) this.kickAudio();
+        /* v80：待对位音频 seek 未决、或本 tick 刚释放过时，不由这里定音频位置
+           （释放钩子/超时兜底负责），免得刚对到目标帧又被拉回断点。 */
+        if (this._pendingAudioSeek == null && !audioReleasedThisTick) {
+          /* 音频也回到断点（它停在缓冲耗尽处，比视频时钟略早），再续播，音画不错位。 */
+          if (this.audio && !this.audioFailed) { try { this.audio.currentTime = this._freezeBase; } catch (e) {} }
+          if (this.audio && !this.audioFailed && this.audio.paused) this.kickAudio();
+        }
       }
       if (this.events.onBuffering) this.events.onBuffering(stalled);
     }
@@ -14841,16 +14875,30 @@ H264WasmPlayer.prototype.seek = function (seconds) {
     /* v79：原地快进记目标点（案卷 id 31）——displayCounter 指回同步帧，
        displayTick 丢掉目标点之前的旧帧，不播同步点起的追赶画面。 */
     this._seekTargetPts = target;
+    /* v80：原地快进音频不立即跳目标（案卷 id 32）——音频分段经 MSE 逐个贴、
+       贴片落后于视频取流/解封装，seek 瞬间音频缓冲末端常在目标之前；此时
+       audio.currentTime=target 会被 MSE 钳制到缓冲末端，音频从旧位置续播，
+       而视频时钟跟音频走、画面又被 _seekTargetPts 卡在目标帧之前，音画
+       错位且无人再对齐。改成：音频暂停等目标帧，首个目标帧显示时再由
+       displayTick 的释放钩子把音频对到该帧 pts 续播。 */
+    this._pendingAudioSeek = target;
+    this._pendingAudioSeekAt = performance.now();
     if (this.audio && !this.audioFailed) {
-      try { this.audio.currentTime = target; } catch (e) {}
+      try { this.audio.pause(); } catch (e) {}
+      /* v80补：同 load() 暂停清毒——缓冲中等数据时 play() 仍 pending，pause 会把它
+         以 AbortError 拒掉置 audioFailed，释放钩子的 kickAudio 会直接返回致静音。 */
+      var _p80 = this, _s80 = this.loadSeq;
+      setTimeout(function () {
+        if (_s80 === _p80.loadSeq && !_p80.destroyed && _p80.audio && !_p80.audio.error) _p80.audioFailed = false;
+      }, 0);
     }
     this.clockBase = target;
     this.clockStart = performance.now();
-    /* v73：seek 即重定位，缓冲冻住的状态随之清掉（下个 tick 按新位置重判是否还卡）；若在播则恢复音频。 */
+    /* v73：seek 即重定位，缓冲冻住的状态随之清掉（下个 tick 按新位置重判是否还卡）。 */
     if (this._buffering) {
       this._buffering = false;
       if (this.events.onBuffering) this.events.onBuffering(false);
-      if (this.state === "playing" && this.audio && !this.audioFailed && this.audio.paused) this.kickAudio();
+      /* v80：这里不 kickAudio——音频正暂停等目标帧，释放钩子会续播。 */
     }
     if (this.state === "paused" || this.state === "ready") {
       var fed = 0;
@@ -14900,7 +14948,20 @@ H264WasmPlayer.prototype._repointAudioReload = function (startTime, seq) {
       setTimeout(onReady, 1000);
       return;
     }
-    var start = a.buffered.start(0), end = a.buffered.end(a.buffered.length - 1);
+    /* v80：只认含目标区的新缓冲（案卷 id 32）——重载后旧 MediaSource 未切走前
+       buffered 里还是旧数据（末段末端远在 startTime 之前），按它夹取会把音频
+       指到旧数据末端、置 done 后不再纠正，画面被跟音频走的时钟卡在旧位置。
+       末段末端未到 startTime 就继续等新数据，不指位、不置 done。 */
+    var lastIdx = a.buffered.length - 1;
+    var start = a.buffered.start(lastIdx), end = a.buffered.end(lastIdx);
+    if (end < startTime - 0.05) {
+      tries += 1;
+      if (tries > 10) return;
+      a.addEventListener("loadedmetadata", onReady);
+      a.addEventListener("canplay", onReady);
+      setTimeout(onReady, 1000);
+      return;
+    }
     var now = self.clock();
     var t = now;
     if (t < startTime) t = startTime;
@@ -15899,6 +15960,8 @@ HevcFallbackPlayer.prototype.resetEpisode = function () {
   this.clockBase = 0; this.clockStart = performance.now();
   this._seekTargetPts = null; /* v79：原地快进丢同步点旧帧的标记，换集清掉 */
   this._lastShownPts = -1; /* v79：实际渲染帧的 pts，换集清掉 */
+  this._pendingAudioSeek = null; /* v80：原地快进音频对位标记（目标点），目标帧显示后释放 */
+  this._pendingAudioSeekAt = 0; /* v80：待对位音频 seek 的发起时间（ms，超时兜底用） */
   this.suppressedWarned = false;
   /* v33：音频元素全程复用（QQ 音乐模式，用户 2026-11-29 10:40 纠正：
      “点击下一集也是用音频元素复用”）——自动续播、手动下一集、手动选集
@@ -16222,7 +16285,7 @@ HevcFallbackPlayer.prototype.displayTick = function () {
   this.raf = requestAnimationFrame(function () { self.displayTick(); });
   if (this.state !== "playing" && this.state !== "paused" && this.state !== "ready") return;
   var t = this.clock();
-  var frame = null, framePts = -1;
+  var frame = null, framePts = -1, clearedTarget = false;
   for (;;) {
     var head = this.frameQueue[0];
     if (!head || head.pts > t) break;
@@ -16231,7 +16294,7 @@ HevcFallbackPlayer.prototype.displayTick = function () {
        同步帧，画面会落后音频达关键帧间隔。目标点之前的帧只解码（做参考）
        不显示，目标帧一到即显示；标记随即清掉。0.05s 容差防帧边界抖动。 */
     if (this._seekTargetPts != null && head.pts < this._seekTargetPts - 0.05) continue;
-    if (this._seekTargetPts != null) this._seekTargetPts = null;
+    if (this._seekTargetPts != null) { this._seekTargetPts = null; clearedTarget = true; }
     frame = head.frame;
     framePts = head.pts;
   }
@@ -16251,6 +16314,13 @@ HevcFallbackPlayer.prototype.displayTick = function () {
       this.firstFrameShown = true;
       if (this.events.onFirstFrame) this.events.onFirstFrame({ width: frame.width, height: frame.height, duration: this.durationSec });
     }
+  }
+  /* v80：原地快进音频对位释放（案卷 id 32）——首个目标帧一显示，音频对到
+     该帧 pts 再续播；3 秒仍未显示则兜底对到当前时钟（防永久静音）。 */
+  if (clearedTarget && frame && this._pendingAudioSeek != null) {
+    this._releaseAudioSeek(framePts);
+  } else if (this._pendingAudioSeek != null && performance.now() - this._pendingAudioSeekAt > 3000) {
+    this._releaseAudioSeek(this.clock());
   }
   if (this.events.onTime) this.events.onTime(t, this.durationSec);
   /* v14：流式下 feedIndex 追上 samples.length 只是“已下部分播完了”；
@@ -16292,9 +16362,19 @@ HevcFallbackPlayer.prototype.seek = function (seconds) {
   /* v79：原地快进记目标点（案卷 id 31）——displayCounter 指回同步帧，
      displayTick 丢掉目标点之前的旧帧，不播同步点起的追赶画面。 */
   this._seekTargetPts = target;
+  /* v80：同 H264 原地 seek（案卷 id 32）——音频不立即跳目标，暂停等目标帧，
+     首个目标帧显示时由 displayTick 的释放钩子对位续播。 */
+  this._pendingAudioSeek = target;
+  this._pendingAudioSeekAt = performance.now();
   if (this.paramSets && this.decoder) this.decoder.feed(this.paramSets);
   if (this.audio && !this.audioFailed) {
-    try { this.audio.currentTime = target; } catch (e) {}
+    try { this.audio.pause(); } catch (e) {}
+    /* v80补：同 H264 seek 暂停清毒——pending 的 play() 被 pause 以 AbortError 拒掉
+       会置 audioFailed，释放钩子的 kickAudio 会直接返回致静音。 */
+    var _p80 = this, _s80 = this.loadSeq;
+    setTimeout(function () {
+      if (_s80 === _p80.loadSeq && !_p80.destroyed && _p80.audio && !_p80.audio.error) _p80.audioFailed = false;
+    }, 0);
   }
   this.clockBase = target;
   this.clockStart = performance.now();
@@ -16308,6 +16388,38 @@ HevcFallbackPlayer.prototype.seek = function (seconds) {
     }
     this.displayTick();
   }
+};
+/* v80：快进音频对位释放（案卷 id 32，H264 与回落共用，见 H264 构造尾的借用表）——
+   音频对到画面位置 pts，夹到含该点的缓冲区间内；在播则续播，暂停则只对位。
+   缓冲末端落后时取含该点区间的最近边界（画面跟音频走，会等音频追上来自洽），
+   绝不把音频指到缓冲外再被 MSE 钳回旧位置。 */
+HevcFallbackPlayer.prototype._releaseAudioSeek = function (pts) {
+  var target = this._pendingAudioSeek;
+  this._pendingAudioSeek = null;
+  this._pendingAudioSeekAt = 0;
+  if (target == null || !this.audio || this.audioFailed) return;
+  var t = pts;
+  try {
+    var a = this.audio;
+    if (a.buffered && a.buffered.length) {
+      var i, rs, re, found = false;
+      for (i = 0; i < a.buffered.length; i++) {
+        rs = a.buffered.start(i); re = a.buffered.end(i);
+        if (t >= rs - 0.05 && t <= re + 0.05) { found = true; break; }
+      }
+      if (!found) {
+        var best = null;
+        for (i = 0; i < a.buffered.length; i++) {
+          rs = a.buffered.start(i); re = a.buffered.end(i);
+          var cand = (re < t) ? re - 0.05 : rs + 0.05;
+          if (best == null || Math.abs(cand - t) < Math.abs(best - t)) best = cand;
+        }
+        if (best != null) t = Math.max(0, best);
+      }
+    }
+    if (Number.isFinite(t) && t >= 0) a.currentTime = t;
+  } catch (e) {}
+  if (this.state === "playing" && this.audio.paused) this.kickAudio();
 };
 HevcFallbackPlayer.prototype.setVolume = function (v) { if (this.audio) this.audio.volume = Math.max(0, Math.min(1, v)); };
 HevcFallbackPlayer.prototype.setMuted = function (m) { if (this.audio) this.audio.muted = m; };
