@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 80;
+var PLUGIN_VERSION = 81;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -17054,6 +17054,8 @@ function armHideTimer() {
 function setPlaying(p) {
   var changed = (player.playing !== p);
   player.playing = p;
+  /* id33：播/停是屏幕常亮的唯一 choke 点——播即持锁、停即放锁。 */
+  if (p) { player._lastPlayingAt = Date.now(); requestWakeLock(); } else { releaseWakeLock(); }
   var E = playerEls();
   E.playBtn.innerHTML = p
     ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>'
@@ -17293,6 +17295,85 @@ function stopAllPlayers() {
   if (player.h264) { try { player.h264.destroy(); } catch (e) {} player.h264 = null; }
   var _nv = $("nativeVideo");
   if (_nv && !_nv.paused) { try { _nv.pause(); } catch (e) {} }
+  /* id33：切源/停播即放锁、清掉“隐藏前在播”标记。 */
+  releaseWakeLock();
+  player._wasPlayingBeforeHide = false;
+}
+
+/* id33（案卷 id 33）：后台/锁屏回来只剩画面没声音 + 看着看着锁屏。
+   两件事都缺在页内：①逐帧循环从不重踢被系统暂停的音频元素（kickAudio 只在
+   play/seek/缓冲翻转/挂载时调，稳态播放里一次都不调——探针实测外部暂停后 8s
+   内 kickAudio 0 次、音频 currentTime 钉死、画面靠 performance 时钟继续走）；
+   ②播放时没人持有屏幕常亮（壳子只加 FLAG_FULLSCREEN、插件从不请求 Wake Lock）。
+   修法：visibilitychange 回可见时按“隐藏前在播”恢复（WASM 路先把音频指回当前
+   画面时钟再起播，否则声画差出隐藏时长；原生路直接 play）；播即持 Screen Wake
+   Lock、停即放锁，锁随页面隐藏自动释放、回可见重拿。 */
+var _id33WakeLock = null;
+var _id33VisRegistered = false;
+function requestWakeLock() {
+  try {
+    if (document.hidden) return; /* 隐藏时不拿锁：250ms 进度定时器每 tick 都会调 setPlaying(true)，不守这一条锁一放就被 tick 立即重新拿回来。 */
+    if (!("wakeLock" in navigator) || !navigator.wakeLock || !navigator.wakeLock.request) return;
+    if (_id33WakeLock && !_id33WakeLock.released) return;
+    navigator.wakeLock.request("screen").then(function (lock) {
+      _id33WakeLock = lock;
+      player._wakeLockHeld = true;
+      lock.addEventListener("release", function () { if (_id33WakeLock === lock) { _id33WakeLock = null; player._wakeLockHeld = false; } });
+    }).catch(function () { _id33WakeLock = null; player._wakeLockHeld = false; });
+  } catch (e) {}
+}
+function releaseWakeLock() {
+  try {
+    if (_id33WakeLock) { var l = _id33WakeLock; _id33WakeLock = null; player._wakeLockHeld = false; var r = l.release(); if (r && r.catch) r.catch(function () {}); }
+  } catch (e) {}
+}
+function resumeAfterVisible() {
+  if (!player._wasPlayingBeforeHide) return;
+  player._wasPlayingBeforeHide = false;
+  var b = getBackend();
+  if (!b) { requestWakeLock(); return; }
+  /* 注意：后端 state 停留在 playing（displayTick 不知道音频元素被系统停了），
+     不能拿 b.isPaused()（state 级）当恢复门——要看媒体元素本身停没停。 */
+  var mediaPaused = b.isPaused();
+  try {
+    if (player.mode === "fallback") {
+      var p0 = player.h264 || player.fallback;
+      if (p0 && p0.audio) mediaPaused = mediaPaused || p0.audio.paused;
+    } else {
+      var v0 = $("nativeVideo");
+      if (v0) mediaPaused = mediaPaused || v0.paused;
+    }
+  } catch (e) {}
+  if (!mediaPaused) { requestWakeLock(); return; }
+  /* WASM 路：音频停在隐藏前的旧位置，画面时钟（performance 时钟）已走到回来的位置；
+     直接 play 会声画差出隐藏时长——先把音频指回当前画面时钟再起播。 */
+  try {
+    var p = player.mode === "fallback" ? (player.h264 || player.fallback) : null;
+    if (p && p.audio && !p.audioFailed && p.audio.readyState >= 1) {
+      var t = p.clock();
+      if (isFinite(t) && t >= 0) { try { p.audio.currentTime = t; } catch (e) {} }
+    }
+  } catch (e) {}
+  try { var pr = b.play(); if (pr && pr.catch) pr.catch(function () {}); } catch (e) {}
+  requestWakeLock();
+}
+function registerVisibilityHandlers() {
+  if (_id33VisRegistered) return;
+  _id33VisRegistered = true;
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      /* 隐藏前在播才记：系统随后才停媒体（原生 pause 事件先到会把 playing 置 false），
+         故放宽到 5s 内播过也算在播——用户显式暂停超过 5s 再切后台不自动恢复。 */
+      player._wasPlayingBeforeHide = !!player.playing ||
+        (player._lastPlayingAt ? (Date.now() - player._lastPlayingAt < 5000) : false);
+      releaseWakeLock();
+    } else {
+      resumeAfterVisible();
+    }
+  });
+  window.addEventListener("pageshow", function () {
+    if (!document.hidden) resumeAfterVisible();
+  });
 }
 
 function startFallback(srcs, token) {
@@ -17445,6 +17526,7 @@ function playEpisode(index, opts) {
   if (!detail || !detail.episodes[index]) return;
   /* v40 (QQ模式)：点集/下一集手势里先解锁回落音频元素（见 unlockFallbackAudioInGesture）。 */
   unlockFallbackAudioInGesture();
+  registerVisibilityHandlers(); /* id33：只注册一次，管后台回来恢复 + 屏幕常亮 */
   var token = ++player.loadToken;
   /* v9：初始方向按内容定（同剧换集用上一个视频的真实宽高；新剧星芽竖屏、CMS 横屏），
      不再写死竖屏。全屏请求仍在点按手势里立即发出，不等元数据。 */
