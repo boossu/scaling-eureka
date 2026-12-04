@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 87;
+var PLUGIN_VERSION = 90;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14227,6 +14227,7 @@ function H264WasmPlayer(canvas, events) {
   this._bridgeBarred = false;
   this._seekReload = false;
   this._readyBasePts = 0;
+  this._ptsBase = null; /* id39：集内恒定 PTS 基数（首播首帧绝对 PTS，t27 为 1.433）——E9 读秒换算与 seek 坐标换算只认它；_audioBasePts 每 load 重算（重载后变成目标分片首帧），不能当换算基数。 */
   this._playlist = null;
   this._m3u8Url = null;
   this._audioBaseDirty = false;
@@ -14290,9 +14291,14 @@ function hikerFetchAsyncText(url, optionsJson) {
     var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
     if (!nf || typeof nf.fetchAsync !== "function") { reject(new Error("no async bridge")); return; }
     var callbackId = "fa" + (++_hikerAsyncSeq) + "_" + Date.now();
+    /* id41：桥超时 15s → 45s。壳子 OkHttp 单次 callTimeout 20s × 2 次尝试 ≈ 40s，
+       JS 的 15s 比壳子自己的预算还短：一次 25 秒的桥取流壳子本可取回，JS 却在
+       15 秒处拒掉、重试又拒掉，与直连的 S9b 同款死循环（慢但活着的取流永不到达）。
+       45s 盖住壳子预算 + 余量；黑洞（桥永不回）时仍会超时重试，主线程不冻
+       （异步回调），只是重试间隔变长——V7 复核须按 45s 窗口重测重试次数。 */
     var timer = setTimeout(function () {
-      if (_hikerAsyncPending[callbackId]) { delete _hikerAsyncPending[callbackId]; reject(new Error("fetch timeout (15s no response)")); }
-    }, 15000);
+      if (_hikerAsyncPending[callbackId]) { delete _hikerAsyncPending[callbackId]; reject(new Error("fetch timeout (45s no response)")); }
+    }, 45000);
     _hikerAsyncPending[callbackId] = { resolve: resolve, reject: reject, timer: timer };
     try { nf.fetchAsync(url, optionsJson, callbackId); }
     catch (e) { delete _hikerAsyncPending[callbackId]; clearTimeout(timer); reject(e); }
@@ -14335,23 +14341,48 @@ H264WasmPlayer.prototype.fetchBytes = function (url, segIdx, signal) {
      超时覆盖响应头 + 体全程（只在体收完或出错时清定时器，防“回了头、体挂起”仍卡死）；
      超时 abort 与 load 切集 abort 同为 AbortError，v76 的“abort 不回落桥”照旧，
      seq 检查区分新旧 load（旧 load 的超时/切集 abort 在 fetchWithRetry 里静默丢弃）。 */
-  var fetchSignal = signal, timeoutId = null;
+  /* id41：空闲超时——v78 的 15 秒是总时长超时：一次取流超过 15 秒就掐掉，
+     不管数据是不是在流动。慢网上一个分片要 20 秒才取完，每次尝试都在 15 秒
+     处被掐、重试又被掐，分片永不到达、贴片指针卡在缺口、播放永久冻住
+     （S9b 复现：20 秒分片 60 秒窗口内 0 次成功）。改成空闲超时：每收到一块
+     数据就重算 15 秒，只有 15 秒内一块数据都没到才 abort；回了头、体挂起
+     （v78 原意）仍会被掐，慢但流动的取流能取完。 */
+  var fetchSignal = signal, timeoutId = null, timeoutCtrl = null, timeoutReason = undefined;
+  function resetIdleTimer() {
+    if (!timeoutCtrl) return;
+    if (timeoutId) clearTimeout(timeoutId);
+    timeoutId = setTimeout(function () { timeoutCtrl.abort(timeoutReason); }, 15000);
+  }
   if (typeof AbortController !== "undefined") {
-    var timeoutCtrl = new AbortController();
+    timeoutCtrl = new AbortController();
     if (signal) {
       if (signal.aborted) timeoutCtrl.abort();
       else signal.addEventListener("abort", function () { timeoutCtrl.abort(); }, { once: true });
     }
     /* 超时 abort 带可读原因（DOMException，name 仍为 AbortError）：致命时界面显示
-       “取流超时（15s 无响应）”而不是浏览器默认的 “signal is aborted without reason”。 */
-    var timeoutReason = (typeof DOMException !== "undefined")
-      ? new DOMException("取流超时（15s 无响应）", "AbortError") : undefined;
+       “取流超时（15s 无数据）”而不是浏览器默认的 “signal is aborted without reason”。 */
+    timeoutReason = (typeof DOMException !== "undefined")
+      ? new DOMException("取流超时（15s 无数据）", "AbortError") : undefined;
     timeoutId = setTimeout(function () { timeoutCtrl.abort(timeoutReason); }, 15000);
     fetchSignal = timeoutCtrl.signal;
   }
   return (fetchSignal ? fetch(url, { signal: fetchSignal }) : fetch(url)).then(function (res) {
     if (!res.ok) throw new Error("HTTP " + res.status);
-    return res.arrayBuffer();
+    if (!res.body || typeof res.body.getReader !== "function") return res.arrayBuffer();
+    var reader = res.body.getReader();
+    var chunks = [], loaded = 0;
+    function pump() {
+      return reader.read().then(function (r) {
+        if (r.done) {
+          var out = new Uint8Array(loaded), p = 0;
+          for (var i = 0; i < chunks.length; i++) { out.set(chunks[i], p); p += chunks[i].length; }
+          return out.buffer;
+        }
+        if (r.value) { chunks.push(r.value); loaded += r.value.byteLength; resetIdleTimer(); }
+        return pump();
+      });
+    }
+    return pump();
   }).then(function (ab) { if (timeoutId) clearTimeout(timeoutId); return new Uint8Array(ab); })
   .catch(function (e) {
     if (timeoutId) clearTimeout(timeoutId);
@@ -14460,6 +14491,7 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
   this._m3u8Url = m3u8Url;
   this.setState("loading");
   this.resetEpisode();
+  if (!seekReload) this._ptsBase = null; /* id39：新集重定基数；跳段重载沿用本集基数（resetEpisode 不清它）。 */
   this.prepareAudioEarly();
   /* v80：跳段重载时先停住音频（案卷 id 32）——prepareAudioEarly 末尾 kickAudio
      会在新 MediaSource 就绪前把旧数据续播起来（旧队列还在往旧 SourceBuffer
@@ -14674,6 +14706,7 @@ H264WasmPlayer.prototype.tryAppendStreaming = function () {
            clock() 切到音频时不回跳。只对首播；跳段重载时钟已在 startTime，不动。 */
         if (!this._seekReload && this.ptsSorted.length) {
           this.clockBase = this.ptsSorted[0];
+          this._ptsBase = this.ptsSorted[0]; /* id39：集内恒定基数与时钟同点定死，重载不重算。 */
           this.clockStart = performance.now();
         }
         if (this._readyResolve) { var r = this._readyResolve; this._readyResolve = null; this._readyReject = null; r(); }
@@ -14819,10 +14852,16 @@ H264WasmPlayer.prototype.flushDrain = function () {
 };
 
 H264WasmPlayer.prototype.startLoops = function () {
-  if (this.decodeRunning) return;
-  this.decodeRunning = true;
   var self = this;
-  (async function () { await self.decodeLoop(); })();
+  if (!this.decodeRunning) {
+    this.decodeRunning = true;
+    (async function () { await self.decodeLoop(); })();
+  }
+  /* id40：解码循环与显示循环分开管——后台停住 displayTick 的 rAF 后 decodeRunning
+     仍为真，旧写法直接返回、永不重注册 displayTick，画面永久定住、点播放与拖动
+     都救不回来（B1r 复现：lastShown 钉死 10s+、fq=90、拖动后 _pendingAudioSeek 挂住；
+     B2 证实 id33 单独也救不回：resumeAfterVisible 调 play() 同样撞上这个早退）。
+     显示 rAF 每次都重保一帧；循环活着时 cancel+重注册只换一帧待跑，不会双跑。 */
   cancelAnimationFrame(this.raf);
   this.raf = requestAnimationFrame(function () { self.displayTick(); });
 };
@@ -14947,9 +14986,12 @@ H264WasmPlayer.prototype.displayTick = function () {
   /* v87: onTime / end-of-episode in content time -- the clock now sits on absolute PTS
      (t includes the base), while progress / duration are content seconds; without
      conversion the progress bar would start at 0.5% and the no-audio end check would
-     fire ~1.4s early. Base is _audioBasePts (old behaviour when there is no audio). */
-  var contentT = (this._audioBasePts != null) ? Math.max(0, t - this._audioBasePts) : t;
-  var endT = (this._audioBasePts != null) ? (this.durationSec + this._audioBasePts) : this.durationSec;
+     fire ~1.4s early. Base is _ptsBase (episode-constant; _audioBasePts re-bases on
+     every load -- after a seek reload it becomes the target segment's first audio
+     frame, so subtracting it would restart the counter from ~0: case id 39). */
+  var _base = (this._ptsBase != null) ? this._ptsBase : this._audioBasePts;
+  var contentT = (_base != null) ? Math.max(0, t - _base) : t;
+  var endT = (_base != null) ? (this.durationSec + _base) : this.durationSec;
   if (this.events.onTime) this.events.onTime(contentT, this.durationSec);
   if (this.audioFailed && this.feedIndex >= this.aus.length && this.frameQueue.length === 0 &&
       this.durationSec > 0 && t >= endT - 0.05) this.handleEnded();
@@ -14973,12 +15015,25 @@ H264WasmPlayer.prototype.pause = function () {
 H264WasmPlayer.prototype.seek = function (seconds) {
   if (this.destroyed || !this._playlist) return;
   var target = Math.max(0, Math.min(seconds, this.durationSec || 0));
+  /* id39：seek 入口把内容时间换算成绝对 PTS——v87 起时钟/帧 pts/音频时间轴全是绝对 PTS，
+     内容目标直接喂给绝对坐标会偏早一个基数（t27 为 1.433s，S2/S4 实测显示与画面双双 -1.3~-1.6s）。
+     基数取集内恒定的 _ptsBase，未定则回落 _audioBasePts（无音频时为 null → 0）。
+     跳段重载的 h264SegForTime 仍用内容 target（清单是内容时间）。 */
+  var _seekBase = (this._ptsBase != null) ? this._ptsBase : (this._audioBasePts != null ? this._audioBasePts : 0);
+  var targetAbs = target + _seekBase;
   /* v76：快进到已取数据内——原地重定位（旧逻辑，S2 对照 0ms 错误内容）。
      快进到前沿之外——绝不能原地定位（旧逻辑的 bug：时钟钉在目标、画面播前沿旧内容、
      音频等不到数据，中间分片取不到就永久卡住）。改走跳段重载：取流从目标分片起重取，
      目标分片一到即从目标处播。已取区间是 [_readyBasePts, _maxPts]（跳段重载后下界
      不是 0——重载到 16s 后只有 16-24s 的帧，再往回点 6s 也必须重载，不能原地定位）。 */
-  if (this.aus.length && target >= this._readyBasePts - 0.05 && target <= this._maxPts + 0.05) {
+  if (this.aus.length && targetAbs >= this._readyBasePts - 0.05 && targetAbs <= this._maxPts + 0.05) {
+    /* id39返工：起解点恢复成内容 target（v87 的值）——v88 把 targetAbs 喂给 findSeekSync，
+       解码从目标同步帧起，首个目标帧 0.2–0.4 秒即显示，释放钩子随即触发时音频缓冲只到
+       5–7 秒，_releaseAudioSeek 钳制到缓冲末端（刑部实测 ct=4.82/5.68/6.67），音频从目标
+       前 4–5 秒（B 最多 14 秒）续播、画面冻在目标帧，5 秒内多未追上。v87 因内容目标被
+       当成绝对坐标，起解点落在目标前约 2 秒，解码窗口让音频缓冲先填满到目标，释放点正
+       落在目标（ct=10.03–10.14）。只退起解点：范围检查/_seekTargetPts/_pendingAudioSeek/
+       clockBase 仍用 targetAbs（显示修法不动）；重载分支仍传内容 target，不动。 */
     var r = findSeekSync(this.ptsSorted, this.displayOrder, this.isSync, this.displayIndexOf, target);
     if (this.decoderPtr && this.h264Api) { try { this.h264Api.flush(this.decoderPtr); } catch (e) {} }
     this.frameQueue = [];
@@ -14988,14 +15043,14 @@ H264WasmPlayer.prototype.seek = function (seconds) {
     this.fedDisplayPts = this.displayCounter > 0 ? (this.ptsSorted[this.displayCounter - 1] || 0) : 0;
     /* v79：原地快进记目标点（案卷 id 31）——displayCounter 指回同步帧，
        displayTick 丢掉目标点之前的旧帧，不播同步点起的追赶画面。 */
-    this._seekTargetPts = target;
+    this._seekTargetPts = targetAbs;
     /* v80：原地快进音频不立即跳目标（案卷 id 32）——音频分段经 MSE 逐个贴、
        贴片落后于视频取流/解封装，seek 瞬间音频缓冲末端常在目标之前；此时
        audio.currentTime=target 会被 MSE 钳制到缓冲末端，音频从旧位置续播，
        而视频时钟跟音频走、画面又被 _seekTargetPts 卡在目标帧之前，音画
        错位且无人再对齐。改成：音频暂停等目标帧，首个目标帧显示时再由
        displayTick 的释放钩子把音频对到该帧 pts 续播。 */
-    this._pendingAudioSeek = target;
+    this._pendingAudioSeek = targetAbs;
     this._pendingAudioSeekAt = performance.now();
     if (this.audio && !this.audioFailed) {
       try { this.audio.pause(); } catch (e) {}
@@ -15006,7 +15061,7 @@ H264WasmPlayer.prototype.seek = function (seconds) {
         if (_s80 === _p80.loadSeq && !_p80.destroyed && _p80.audio && !_p80.audio.error) _p80.audioFailed = false;
       }, 0);
     }
-    this.clockBase = target;
+    this.clockBase = targetAbs;
     this.clockStart = performance.now();
     /* v73：seek 即重定位，缓冲冻住的状态随之清掉（下个 tick 按新位置重判是否还卡）。 */
     if (this._buffering) {
@@ -15023,6 +15078,10 @@ H264WasmPlayer.prototype.seek = function (seconds) {
       }
       this.displayTick();
     }
+    /* id40：播着拖动（state=playing）不走上面分支；displayTick 死在后台时，只靠
+       seek 里的 displayTick() 救不回来——startLoops 重保显示 rAF，目标帧才能显示、
+       音频释放钩子（_releaseAudioSeek）才能跑，拖动才可用。循环活着时只是重保一帧。 */
+    this.startLoops();
     return;
   }
   var seg = h264SegForTime(this._playlist.segments, target);
@@ -17058,7 +17117,10 @@ function getBackend() {
     return {
       play: function () { return p.play(); }, pause: function () { p.pause(); },
       seek: function (t) { p.seek(t); },
-      getTime: function () { return p.currentTime; },
+      /* id39：回放位置一律用内容时间——H264 的 currentTime 是绝对 PTS 时钟（v87），须减集内恒定基数 _ptsBase，
+         否则 progressTimer 每 250ms 把绝对时间写进 player.time，与 displayTick 的内容时间打架（读秒在正确值与 +基数之间闪）；
+         回落 mp4 没有该字段，原样返回（本就是内容时间）。 */
+      getTime: function () { return (p._ptsBase != null) ? Math.max(0, p.currentTime - p._ptsBase) : p.currentTime; },
       getDuration: function () { return p.duration; },
       isPaused: function () { return p.paused; },
       setVolume: function (v) { p.setVolume(v); },
@@ -17168,6 +17230,8 @@ function armHideTimer() {
 function setPlaying(p) {
   var changed = (player.playing !== p);
   player.playing = p;
+  /* id33：播/停是屏幕常亮的唯一 choke 点——播即持锁、停即放锁。 */
+  if (p) { player._lastPlayingAt = Date.now(); requestWakeLock(); } else { releaseWakeLock(); }
   var E = playerEls();
   E.playBtn.innerHTML = p
     ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>'
@@ -17407,6 +17471,88 @@ function stopAllPlayers() {
   if (player.h264) { try { player.h264.destroy(); } catch (e) {} player.h264 = null; }
   var _nv = $("nativeVideo");
   if (_nv && !_nv.paused) { try { _nv.pause(); } catch (e) {} }
+  /* id33：切源/停播即放锁、清掉“隐藏前在播”标记。 */
+  releaseWakeLock();
+  player._wasPlayingBeforeHide = false;
+}
+
+/* id33（案卷 id 33）：后台/锁屏回来只剩画面没声音 + 看着看着锁屏。
+   两件事都缺在页内：①逐帧循环从不重踢被系统暂停的音频元素（kickAudio 只在
+   play/seek/缓冲翻转/挂载时调，稳态播放里一次都不调——探针实测外部暂停后 8s
+   内 kickAudio 0 次、音频 currentTime 钉死、画面靠 performance 时钟继续走）；
+   ②播放时没人持有屏幕常亮（壳子只加 FLAG_FULLSCREEN、插件从不请求 Wake Lock）。
+   修法：visibilitychange 回可见时按“隐藏前在播”恢复（WASM 路先把音频指回当前
+   画面时钟再起播，否则声画差出隐藏时长；原生路直接 play）；播即持 Screen Wake
+   Lock、停即放锁，锁随页面隐藏自动释放、回可见重拿。 */
+var _id33WakeLock = null;
+var _id33VisRegistered = false;
+function requestWakeLock() {
+  try {
+    if (document.hidden) return; /* 隐藏时不拿锁：250ms 进度定时器每 tick 都会调 setPlaying(true)，不守这一条锁一放就被 tick 立即重新拿回来。 */
+    if (!("wakeLock" in navigator) || !navigator.wakeLock || !navigator.wakeLock.request) return;
+    if (_id33WakeLock && !_id33WakeLock.released) return;
+    navigator.wakeLock.request("screen").then(function (lock) {
+      _id33WakeLock = lock;
+      player._wakeLockHeld = true;
+      lock.addEventListener("release", function () { if (_id33WakeLock === lock) { _id33WakeLock = null; player._wakeLockHeld = false; } });
+    }).catch(function () { _id33WakeLock = null; player._wakeLockHeld = false; });
+  } catch (e) {}
+}
+function releaseWakeLock() {
+  try {
+    if (_id33WakeLock) { var l = _id33WakeLock; _id33WakeLock = null; player._wakeLockHeld = false; var r = l.release(); if (r && r.catch) r.catch(function () {}); }
+  } catch (e) {}
+}
+function resumeAfterVisible() {
+  if (!player._wasPlayingBeforeHide) return;
+  player._wasPlayingBeforeHide = false;
+  var b = getBackend();
+  if (!b) { requestWakeLock(); return; }
+  /* 注意：后端 state 停留在 playing（displayTick 不知道音频元素被系统停了），
+     不能拿 b.isPaused()（state 级）当恢复门——要看媒体元素本身停没停。 */
+  var mediaPaused = b.isPaused();
+  try {
+    if (player.mode === "fallback") {
+      var p0 = player.h264 || player.fallback;
+      if (p0 && p0.audio) mediaPaused = mediaPaused || p0.audio.paused;
+    } else {
+      var v0 = $("nativeVideo");
+      if (v0) mediaPaused = mediaPaused || v0.paused;
+    }
+  } catch (e) {}
+  if (!mediaPaused) { requestWakeLock(); return; }
+  /* WASM 路：音频停在隐藏前的旧位置，直接 play 会声画差出隐藏时长——先把音频指回
+     当前画面位置再起播。画面位置以实际显示帧（_lastShownPts）为准，不用 performance
+     时钟（id40：后台停住 displayTick 时 performance 时钟已跳过隐藏时长、画面却钉在
+     暂停处，按时钟指位会把音频指到画面前数秒外、声画差出隐藏时长；按显示帧指位则
+     从暂停处恢复，与验收一致。显示帧未出时回落时钟。） */
+  try {
+    var p = player.mode === "fallback" ? (player.h264 || player.fallback) : null;
+    if (p && p.audio && !p.audioFailed && p.audio.readyState >= 1) {
+      var t = (p._lastShownPts != null && isFinite(p._lastShownPts)) ? p._lastShownPts : p.clock();
+      if (isFinite(t) && t >= 0) { try { p.audio.currentTime = t; } catch (e) {} }
+    }
+  } catch (e) {}
+  try { var pr = b.play(); if (pr && pr.catch) pr.catch(function () {}); } catch (e) {}
+  requestWakeLock();
+}
+function registerVisibilityHandlers() {
+  if (_id33VisRegistered) return;
+  _id33VisRegistered = true;
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      /* 隐藏前在播才记：系统随后才停媒体（原生 pause 事件先到会把 playing 置 false），
+         故放宽到 5s 内播过也算在播——用户显式暂停超过 5s 再切后台不自动恢复。 */
+      player._wasPlayingBeforeHide = !!player.playing ||
+        (player._lastPlayingAt ? (Date.now() - player._lastPlayingAt < 5000) : false);
+      releaseWakeLock();
+    } else {
+      resumeAfterVisible();
+    }
+  });
+  window.addEventListener("pageshow", function () {
+    if (!document.hidden) resumeAfterVisible();
+  });
 }
 
 function startFallback(srcs, token) {
@@ -17559,6 +17705,7 @@ function playEpisode(index, opts) {
   if (!detail || !detail.episodes[index]) return;
   /* v40 (QQ模式)：点集/下一集手势里先解锁回落音频元素（见 unlockFallbackAudioInGesture）。 */
   unlockFallbackAudioInGesture();
+  registerVisibilityHandlers(); /* id33：只注册一次，管后台回来恢复 + 屏幕常亮 */
   var token = ++player.loadToken;
   /* v9：初始方向按内容定（同剧换集用上一个视频的真实宽高；新剧星芽竖屏、CMS 横屏），
      不再写死竖屏。全屏请求仍在点按手势里立即发出，不等元数据。 */
@@ -17633,8 +17780,13 @@ function playEpisode(index, opts) {
       /* v70：通用诊断第 ⑦ 步实时进度（取流中 X / Y MB（Z%））；首个进度到时第 ④ 步记 ok。 */
       if (typeof genDiagProgress === "function") genDiagProgress(loaded, total);
       /* v73：首帧已出且不在缓冲时不写加载条——边播边取的后续分片不许再盖出“正在加载 X MB”；
-         缓冲中（播到缺口等分片）仍如实显示。 */
-      if (!player._hgStarted || player._h264Buffering) {
+         缓冲中（播到缺口等分片）仍如实显示。
+         id41：MB 进度条只在起播前写——用户定：正常播放时“正在加载 X MB”不许出现，
+         只在快进/拖动等目标时显示。缓冲态的提示由 onBuffering 的“正在加载…”负责
+         （已起播时它仍如实显示、恢复即清掉）；进度事件在缓冲中只记诊断（上行
+         genDiagProgress），不再把 MB 文本盖到浮层上、也不再每到一片就重置
+         renderCenter 的 20 秒清浮层定时器。 */
+      if (!player._hgStarted) {
         player.loadState = total > 0
           ? "正在加载 " + (loaded / 1048576).toFixed(1) + " / " + (total / 1048576).toFixed(1) + " MB"
           : "正在加载 " + (loaded / 1048576).toFixed(1) + " MB";
