@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 85;
+var PLUGIN_VERSION = 86;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14233,10 +14233,6 @@ function H264WasmPlayer(canvas, events) {
   this._reloadPlay = false;
   this._userPaused = false;
   this._fetchAbort = null;
-  /* v85：取流 Referer（案卷 id 37 返工）——醉色门是 Referer 或入门 Cookie（二选一），
-     直连发不出 Referer，只有桥能带；起播时 startH264Wasm 按详情重设（醉色 zsRef，
-     非醉色置空），清单/分片的桥调用都读它。 */
-  this._referer = "";
   /* v71 修：与 HEVC 回落共用的方法不能在类定义处直接借用——HevcFallbackPlayer.prototype 的方法
      赋值语句在本块靠后才执行，定义时拷过来全是 undefined（首测根因：load 里 this.setState 即抛、
      clock 恒错）。构造时整块脚本已执行完，原型方法齐全，在此拷一次。 */
@@ -14259,20 +14255,13 @@ Object.defineProperty(H264WasmPlayer.prototype, "currentState", { get: function 
    注意：桥是同步调用（nf.fetch 直接返回整段字节），会阻塞 JS 主线程直到 OkHttp 取完；
    fetchBytes 在起播后不许调它（见 v75），否则播中取流冻住整个界面。 */
 H264WasmPlayer.prototype.fetchBytesBridge = function (url) {
-  var self = this;
   return new Promise(function (resolve, reject) {
     setTimeout(function () {
       var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
       if (!nf || typeof nf.fetch !== "function") { reject(new Error("无原生桥")); return; }
       var text = null, status = 0;
-      /* v85：桥带 Referer（案卷 id 37 返工）——醉色门是 Referer 或入门 Cookie（二选一）；
-         桥 doFetch 原样转发 options.headers（除 Content-Length），直连发不出 Referer，
-         只有桥能带。_referer 只在醉色起播时设（详情页绝对地址），非醉色无此字段、
-         options 与 v84 完全一致。清单与分片的桥调用同走这里。 */
-      var opts = { encoding: "ISO-8859-1" };
-      if (self._referer) opts.headers = { Referer: self._referer };
       try {
-        text = nf.fetch(url, JSON.stringify(opts));
+        text = nf.fetch(url, JSON.stringify({ encoding: "ISO-8859-1" }));
         if (nf && typeof nf.lastFetchInfo === "function") {
           var info = nf.lastFetchInfo();
           if (typeof info === "string") { var code = parseInt(info.split("|")[0], 10); status = isNaN(code) ? 0 : code; }
@@ -14330,68 +14319,17 @@ H264WasmPlayer.prototype.fetchBytes = function (url, segIdx, signal) {
 };
 H264WasmPlayer.prototype.fetchText = function (url, signal) {
   var self = this;
-  /* v84：清单取流（案卷 id 37）——①直连加 15 秒超时（v78 同款，20 秒规矩内）：
-     fetch 本身无超时，清单直连挂起（服务器只接不回）时永不决出，④⑤双卡
-     “清单拉取中…/WASM 加载中…”、无报错、无恢复（S2 复现：60 秒无定论，主线程活着）。
-     超时即 abort，按 v76 不回落同步桥（abort 不是网络失败；同路桥也会挂起，
-     且桥是同步的、会把主线程冻住）。
-     ②校验回包确为清单：桥（或直连 200）回的错误体/错误页不是 m3u8，
-     parseM3u8 会把任意非 # 行当成分片 URI（S3 复现：桥回的错误体被当成“1 个分片”，
-     又去桥上取分片，一冻 42 秒×2，最后静默卡在解封装失败、无报错、无首帧）。
-     回包不含 #EXTM3U 即按取流失败抛原错，不进 parseM3u8。合法清单首行必为 #EXTM3U，
-     校验不误伤任何真清单。 */
-  function isM3u8(t) {
-    if (!t) return false;
-    var s = String(t).replace(/^[\ufeff\u00ef\u00bb\u00bf\s]*/, "");
-    return s.indexOf("#EXTM3U") === 0;
-  }
-  /* v85：桥先行（案卷 id 37 返工，取流加载优化）——醉色门是 Referer 或入门 Cookie
-     （二选一）。直连发不出 Referer（浏览器禁设头、file:// 页无本站 Referer），
-     且直连到 t33 挂起时 v84 的 15 秒超时白白耗掉（直连本就过不了门）；桥是唯一能
-     带 Referer 的路（doFetch 原样转发 options.headers），_referer 已设时桥先行、
-     快则 1.5 秒回真清单、首帧落在 15 秒内。桥快败/回非清单时落到直连（v84 的直连
-     路照旧），不丢任何通路；无 _referer 时（非醉色）全走 v84 原路（直连先行→桥回落）。
-     注意：桥是同步调用，服务器黑洞时仍会占住主线程（最坏约 42 秒，OkHttp callTimeout
-     20 秒×2）；根治须壳子侧异步桥（见案卷壳子侧规约，本卷闭环另派壳子工部）。 */
-  /* v84 的桥读法抽成共用（Latin-1 解码 + isM3u8 校验，两路同款）： */
-  function readBridge() {
+  return (signal ? fetch(url, { signal: signal }) : fetch(url)).then(function (res) {
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return res.text();
+  }).catch(function (e) {
+    if (e && e.name === "AbortError") throw e;
     return self.fetchBytesBridge(url).then(function (b) {
       var s = "";
       for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
-      if (!isM3u8(s)) throw new Error("清单不是 m3u8（桥回包异常）");
       return s;
-    });
-  }
-  /* v84 的直连（15 秒超时 + isM3u8 校验 + 桥回落），原样抽成函数： */
-  function directFetch() {
-    var fetchSignal = signal, timeoutId = null;
-    if (typeof AbortController !== "undefined") {
-      var timeoutCtrl = new AbortController();
-      if (signal) {
-        if (signal.aborted) timeoutCtrl.abort();
-        else signal.addEventListener("abort", function () { timeoutCtrl.abort(); }, { once: true });
-      }
-      var timeoutReason = (typeof DOMException !== "undefined")
-        ? new DOMException("取流超时（15s 无响应）", "AbortError") : undefined;
-      timeoutId = setTimeout(function () { timeoutCtrl.abort(timeoutReason); }, 15000);
-      fetchSignal = timeoutCtrl.signal;
-    }
-    return (fetchSignal ? fetch(url, { signal: fetchSignal }) : fetch(url)).then(function (res) {
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      return res.text();
-    }).then(function (t) {
-      if (timeoutId) clearTimeout(timeoutId);
-      if (!isM3u8(t)) throw new Error("清单不是 m3u8（直连回包异常）");
-      return t;
-    }).catch(function (e) {
-      if (timeoutId) clearTimeout(timeoutId);
-      if (e && e.name === "AbortError") throw e;
-      if (self._referer) throw e; /* 桥先行已试过，不重复调桥 */
-      return readBridge().catch(function () { throw e; });
-    });
-  }
-  if (self._referer) return readBridge().catch(function () { return directFetch(); });
-  return directFetch();
+    }).catch(function () { throw e; });
+  });
 };
 H264WasmPlayer.prototype.decryptSegment = function (bytes, keyBytes, iv) {
   if (!window.crypto || !crypto.subtle) return Promise.reject(new Error("当前环境不支持 WebCrypto，解不了 AES-128 加密分片"));
@@ -15106,11 +15044,6 @@ function startH264Wasm(url, token) {
   stopAllPlayers();
   var h264 = getH264Player();
   if (!h264) return Promise.resolve();
-  /* v85：把详情页地址交给取流层作 Referer（案卷 id 37 返工）——醉色门是 Referer 或入门
-     Cookie（二选一），直连发不出 Referer，只有桥能带。zsRef 是详情页绝对地址
-     （zsParseList 里 new URL 拼成）；非醉色详情无 zsRef，_referer 置空，取流走 v84 原路。
-     单例 player.h264 跨集/跨源复用，每次起播都重设，不留旧源 Referer。 */
-  h264._referer = (player.detail && player.detail.zsRef) || "";
   /* v71：m3u8 走 WASM——第 ⑤ 步 WASM 解码器开始加载（完成记在 load 里 getH264Decoder 之后）。 */
   if (typeof genDiagSet === "function") genDiagSet("wasm", "run", "WASM 解码器加载中…");
   return h264.load(url).then(function (info) {
