@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 93;
+var PLUGIN_VERSION = 94;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -20717,9 +20717,7 @@ var HikerSandbox = (function () {
     "    title = pdfh(items[i], '.stui-vodlist__thumb&&title');",
     "    img = pdfh(items[i], '.stui-vodlist__thumb&&data-original');",
     "    if (!img) img = pdfh(items[i], '.stui-vodlist__thumb&&src');",
-    "    desc = pdfh(items[i], '.stui-vodlist__detail p&&Text');",
-    "    status = pdfh(items[i], '.pic-text&&Text');",
-    "    if (status) desc = desc ? (desc + ' ' + status) : status;",
+    "    desc = pdfh(items[i], '.pic-text&&Text'); /* id65 打回重修：副标题取 status（.pic-text），不取 actors（.stui-vodlist__detail p 是演员行）。 */",
     "    if (href && title) d.push({url: href, title: title, img: img, desc: desc});",
     "  }",
     "  setResult(d);",
