@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 94;
+var PLUGIN_VERSION = 95;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -16682,8 +16682,26 @@ function fetchText(url, opts) {
   opts = opts || {};
   /* id63：规则取数走控制台代理——桥先行（NativeFetch 桥，无 CORS、经控制台 proxyfetch/壳子 OkHttp），
      桥不存在/抛错/回空/非 2xx 时回落浏览器直连。方法/请求头/请求体原样透传，一个不改、一个不加
-     （v64 zsFetchText“桥先行、直连兜底”同款）。桥是同步调用，只在主线程用；Worker 里的同步取数
-     仍走 __syncXhr（Worker 到主线程只有异步 postMessage，没有同步桥通道，见案卷）。 */
+     （v64 zsFetchText“桥先行、直连兜底”同款）。Worker 里的同步取数仍走 __syncXhr
+     （Worker 到主线程只有异步 postMessage，没有同步桥通道，见案卷）。
+     id67：同步桥绝不许冻住界面——nf.fetch 是同步 Java 调用（OkHttp 全程占主线程，20 秒 × 2 次），
+     上游一慢，主线程冻住几十秒、点按无响应（v94 壳子卡死根因；v93 同款，探针证实 v93/v94
+     在慢桥下行为逐字一致，v93 没卡只是当时上游快）。有异步桥（壳子 v510+ fetchAsync，v87
+     同款契约）走异步桥，后台线程取数、主线程不冻；异步桥失败/回空/非 2xx 再回落直连。
+     无异步桥（旧壳子/控制台/测试台）保留同步桥先行，代理路不断。 */
+  if (hikerHasFetchAsync()) {
+    var o = { method: opts.method || "GET", headers: opts.headers || {} };
+    if (opts.body !== undefined && opts.body !== null) o.body = opts.body;
+    return hikerFetchAsyncText(url, JSON.stringify(o)).then(function (text) {
+      if (typeof text !== "string" || !text.length) throw new Error("bridge returned empty");
+      return text;
+    }).catch(function () {
+      return fetch(url, { method: opts.method || "GET", headers: opts.headers || {}, body: opts.body, signal: opts.signal }).then(function (res) {
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.text();
+      });
+    });
+  }
   var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
   if (nf && typeof nf.fetch === "function") {
     try {
@@ -19124,7 +19142,12 @@ function genRunJs(st, code, ctx) {
   var fetchUrl = url;
   if (host && url.indexOf("hiker://empty##") >= 0) fetchUrl = url.replace("hiker://empty##", host);
   var syncFetch = {};
-  var preP = fetchUrl
+  /* id67：非 http(s) 地址不预取——桥（OkHttp）与直连都取不到 hiker:// 这类地址，
+     壳子里还会掉进 HikerWebFetch 的 WebView 兜底（无 onReceivedError 释放 latch，
+     等满 20 秒才回），每次预取白白耗掉 20 秒（同步桥时还冻住主线程；七猫的分类/
+     详情/搜索地址全是 hiker://empty##…，规则自己在 find_rule 里算真地址）。
+     跳过与预取失败的结果完全一致：resCode=""、syncFetch={}，只是 Worker 立即开跑。 */
+  var preP = (fetchUrl && /^https?:\/\//i.test(fetchUrl))
     ? sandboxFetchText(fetchUrl, { timeoutMs: 25000 }).then(function (t) {
         resCode = t;
         if (t) { syncFetch[fetchUrl] = t; if (fetchUrl !== url) syncFetch[url] = t; }
