@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 101;
+var PLUGIN_VERSION = 102;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -13701,10 +13701,10 @@ function h264GroupAUs(nals, pesPtsSec, frameIntervalSec, lastPtsSec) {
    - 其余非 VCL（SEI 等）跟当前 AU。
    AU 带 sync 标志（含 IDR NAL type 19/20 即关键帧，供播放器 seek 找同步点）。 */
 function hevcGroupAUs(nals, pesPtsSec, frameIntervalSec, lastPtsSec) {
-  var aus = [], cur = null, curHasSlice = false, curHasIdr = false, curPts = null;
+  var aus = [], cur = null, curHasSlice = false, curHasIdr = false, curPts = null, curFirstVcl = -1;
   var emit = function () {
-    if (cur && cur.length) aus.push({ nals: cur, ptsSec: curPts, sync: curHasIdr });
-    cur = null; curHasSlice = false; curHasIdr = false; curPts = null;
+    if (cur && cur.length) aus.push({ nals: cur, ptsSec: curPts, sync: curHasIdr, nalType: curFirstVcl });
+    cur = null; curHasSlice = false; curHasIdr = false; curPts = null; curFirstVcl = -1;
   };
   for (var i = 0; i < nals.length; i++) {
     var nal = nals[i], t = nal.type;
@@ -13713,6 +13713,7 @@ function hevcGroupAUs(nals, pesPtsSec, frameIntervalSec, lastPtsSec) {
       if (curHasSlice) { emit(); cur = [nal]; curPts = (pesPtsSec != null ? pesPtsSec : (lastPtsSec != null ? lastPtsSec + frameIntervalSec : 0)); }
       else { if (!cur) { cur = []; curPts = (pesPtsSec != null ? pesPtsSec : (lastPtsSec != null ? lastPtsSec + frameIntervalSec : 0)); } cur.push(nal); }
       curHasSlice = true;
+      if (curFirstVcl < 0) curFirstVcl = t;
       if (t === 19 || t === 20) curHasIdr = true;
     } else if (t === 32 || t === 33 || t === 34) {
       if (curHasSlice) { emit(); cur = [nal]; curPts = (pesPtsSec != null ? pesPtsSec : (lastPtsSec != null ? lastPtsSec + frameIntervalSec : 0)); }
@@ -13770,7 +13771,7 @@ function h264DemuxTs(bytes) {
           if (lastPtsSec != null && g.ptsSec > lastPtsSec) frameIntervalSec = Math.min(0.1, Math.max(0.005, (g.ptsSec - lastPtsSec) / Math.max(1, 1)));
           notePts(g.ptsSec);
         }
-        aus.push({ data: au, ptsSec: g.ptsSec, sync: !!g.sync });
+        aus.push({ data: au, ptsSec: g.ptsSec, sync: !!g.sync, nalType: (g.nalType != null ? g.nalType : -1) });
       }
     } else if (pid === audioPid) {
       var fullA = pendingAudio ? concatU8(pendingAudio, buf) : buf;
@@ -14242,6 +14243,11 @@ function H264WasmPlayer(canvas, events) {
   this.hevcDecoder = null;
   this._hevcLoading = false;
   this._hevcFailed = false;
+  /* v78(id78)：统一引擎——_fedDisp：已喂 AU 的显示序号（升序，供 HEVC 解码后按
+     显示序配 pts，跳帧后仍对得上）；_mp4Mode：本集走 MP4 整集入口（loadMp4），
+     seek 用内存内重定位，不走 _playlist 的跳段重载。 */
+  this._fedDisp = [];
+  this._mp4Mode = false;
   this.state = "idle";
   this.destroyed = false;
   this.aus = [];
@@ -14310,7 +14316,7 @@ function H264WasmPlayer(canvas, events) {
   if (!H264WasmPlayer._borrowed) {
     H264WasmPlayer._borrowed = true;
     var _hp = HevcFallbackPlayer.prototype;
-    var _m = ["setState", "clock", "prepareAudioEarly", "attachAudioSegments", "appendNextAudioSegment", "kickAudio", "setVolume", "setMuted", "setRate", "resumeAudio", "handleEnded", "_releaseAudioSeek"];
+    var _m = ["setState", "clock", "prepareAudioEarly", "attachAudioSegments", "appendNextAudioSegment", "kickAudio", "setVolume", "setMuted", "setRate", "resumeAudio", "handleEnded", "_releaseAudioSeek", "demuxVideo", "demuxAudio", "probeCodec"];
     for (var _i = 0; _i < _m.length; _i++) H264WasmPlayer.prototype[_m[_i]] = _hp[_m[_i]];
   }
 }
@@ -14418,6 +14424,7 @@ H264WasmPlayer.prototype.resetEpisode = function () {
   this.videoCodec = "";
   this._hevcLoading = false;
   this._hevcFailed = false;
+  this._fedDisp = []; this._mp4Mode = false;
   this.aus = []; this.ptsSorted = []; this.displayOrder = []; this.displayIndexOf = []; this.isSync = [];
   this.durationSec = 0; this.videoW = 0; this.videoH = 0;
   this.feedIndex = 0; this.displayCounter = 0; this.fedDisplayPts = 0;
@@ -14463,6 +14470,8 @@ H264WasmPlayer.prototype._ensureHevcDecoder = function () {
     if (seq !== self.loadSeq || self.destroyed) return;
     self.hevcDecoder = d;
     if (typeof genDiagSet === "function") genDiagSet("wasm", "ok", "libde265 HEVC 已加载");
+    /* v78(id78)：解码器到齐后重判起播条件（tryAppendStreaming 的 HEVC 门等它）。 */
+    if (!self._started) self.tryAppendStreaming();
   }).catch(function (e) {
     self._hevcLoading = false;
     self._hevcFailed = true;
@@ -14685,8 +14694,11 @@ H264WasmPlayer.prototype.tryAppendStreaming = function () {
     this._appendIdx += 1;
     this._appendedSegs += 1;
   }
-  /* 起播条件：已贴 >=1 分片、画面够 2 秒（或已是最后一片）；不等整集。 */
-  if (!this._started && this._appendedSegs > 0 && ((this._maxPts - this._readyBasePts) >= 2 || this._appendIdx >= total)) {
+  /* 起播条件：已贴 >=1 分片、画面够 2 秒（或已是最后一片）；不等整集。
+     v78(id78)：HEVC 还须等 libde265 加载完再起播——此前只等贴片不等解码器，
+     音频（MSE）先跑起来、视频还在等解码器，首帧晚 10 秒、音画差 7 秒（id75 实测）。 */
+  var hevcReady = this.videoCodec !== "hevc" || !!this.hevcDecoder;
+  if (!this._started && this._appendedSegs > 0 && hevcReady && ((this._maxPts - this._readyBasePts) >= 2 || this._appendIdx >= total)) {
     this._started = true;
     if (this._readyResolve) { var r = this._readyResolve; this._readyResolve = null; this._readyReject = null; r(); }
   }
@@ -14801,26 +14813,37 @@ H264WasmPlayer.prototype.finishAudioStreaming = function () {
 
 /* 喂一个 AU（解码序）；解码器按显示序出帧，配 ptsSorted[displayCounter]。 */
 H264WasmPlayer.prototype.feedAu = function (idx) {
-  if (!this.decoderPtr || !this.h264Api) return;
+  if (!this.decoderPtr || !this.h264Api) return false;
   var au = this.aus[idx];
-  if (!au) return;
-  /* v101：HEVC 路——libde265 增量接口：feed 一个 AU（AnnexB），drain 取显示序帧，
-     pts 按 displayCounter 依次配（与 HevcFallbackPlayer.drainFrames 同款）。
-     解码器还在加载时返回，等下一轮 decodeLoop。 */
+  if (!au) return false;
+  /* v101：HEVC 路——libde265 增量接口：feed 一个 AU（AnnexB），drain 取显示序帧。
+     v78(id78)：配 pts 改走 _fedDisp（已喂 AU 的显示序号升序）：解码器按显示序出帧，
+     每出一帧取最小的待配显示序号——跳帧（TRAIL_N 不喂）后仍对得上；旧的
+     displayCounter 依次配在跳帧后会错位。解码器还在加载时返回 false，
+     decodeLoop 不推进 feedIndex（此前直接 return、指针照样推进，首批 AU
+     连同参数集一起丢掉，解码器 10 秒不出帧）。 */
   if (this.videoCodec === "hevc") {
-    if (!this.hevcDecoder) return;
-    try { this.hevcDecoder.feed(au.data); } catch (e) { return; }
+    if (!this.hevcDecoder || this._hevcFailed) return false;
+    try { this.hevcDecoder.feed(au.data); } catch (e) { return false; }
+    /* 入队显示序号（升序插）：drain 按显示序出帧，与最小序号配对。 */
+    var di = this.displayIndexOf[idx];
+    if (di != null) {
+      var pos = this._fedDisp.length;
+      while (pos > 0 && this._fedDisp[pos - 1] > di) pos--;
+      this._fedDisp.splice(pos, 0, di);
+    }
     var frames = this.hevcDecoder.drain();
     for (var i = 0; i < frames.length; i++) {
-      if (this.displayCounter >= this.ptsSorted.length) break;
+      if (!this._fedDisp.length) break;
+      var di2 = this._fedDisp.shift();
       var f = frames[i];
-      this.frameQueue.push({ frame: f, pts: this.ptsSorted[this.displayCounter] || 0 });
+      this.frameQueue.push({ frame: f, pts: this.ptsSorted[di2] || 0 });
       this.displayCounter += 1;
       if (this.videoW === 0) { this.videoW = f.width; this.videoH = f.height; }
     }
     var dp = this.ptsSorted[this.displayIndexOf[idx] || 0] || 0;
     if (dp > this.fedDisplayPts) this.fedDisplayPts = dp;
-    return;
+    return true;
   }
   var code = this.h264Api.decodeBytes(this.decoderPtr, au.data, Math.round(au.ptsSec * 1e6));
   if (code === 1) {
@@ -14833,18 +14856,21 @@ H264WasmPlayer.prototype.feedAu = function (idx) {
   }
   var dp = this.ptsSorted[this.displayIndexOf[idx] || 0] || 0;
   if (dp > this.fedDisplayPts) this.fedDisplayPts = dp;
+  return true;
 };
 
 H264WasmPlayer.prototype.flushDrain = function () {
-  /* v101：HEVC 路——libde265 flush 取 DPB 里剩下的帧，pts 按 displayCounter 依次配。 */
+  /* v101：HEVC 路——libde265 flush 取 DPB 里剩下的帧。
+     v78(id78)：配 pts 改走 _fedDisp（与 feedAu 同款，跳帧后仍对得上）。 */
   if (this.videoCodec === "hevc") {
     if (!this.hevcDecoder || this._flushed) return;
     this._flushed = true;
     var frames = this.hevcDecoder.flush();
     for (var i = 0; i < frames.length; i++) {
-      if (this.displayCounter >= this.ptsSorted.length) break;
+      if (!this._fedDisp.length) break;
+      var di = this._fedDisp.shift();
       var fr = frames[i];
-      this.frameQueue.push({ frame: fr, pts: this.ptsSorted[this.displayCounter] || 0 });
+      this.frameQueue.push({ frame: fr, pts: this.ptsSorted[di] || 0 });
       this.displayCounter += 1;
       if (this.videoW === 0) { this.videoW = fr.width; this.videoH = fr.height; }
     }
@@ -14882,7 +14908,21 @@ H264WasmPlayer.prototype.decodeLoop = async function () {
       var targetPts = this.clock() + 3;
       var fed = 0;
       while (this.feedIndex < this.aus.length && this.fedDisplayPts < targetPts && fed < 3 && this.frameQueue.length < 90) {
-        this.feedAu(this.feedIndex);
+        /* v78(id78)：自适应跳帧——HEVC 解码落后（已喂画面还没到播放点）
+           时跳过 TRAIL_N 帧（NAL type 0，永不被引用，跳了不坏参考链；实测本源
+           占 50%）：只推进指针与 fedDisplayPts，不喂解码器，省一半解码量追上
+           音频时钟；不落后时一帧不少，全量解码。同步帧（IDR）永不跳。 */
+        var _au78 = this.aus[this.feedIndex];
+        if (this.videoCodec === "hevc" && _au78 && _au78.nalType === 0 && this.fedDisplayPts < this.clock()) {
+          var _dp78 = this.ptsSorted[this.displayIndexOf[this.feedIndex] || 0] || 0;
+          if (_dp78 > this.fedDisplayPts) this.fedDisplayPts = _dp78;
+          this.feedIndex += 1;
+          fed += 1;
+          continue;
+        }
+        /* v78(id78)：feedAu 没喂上（解码器未就绪）时不推进指针——此前照样推进，
+           首批 AU 连同参数集一起丢掉（id75 首帧 11.5 秒、音画差 7 秒的根因）。 */
+        if (!this.feedAu(this.feedIndex)) break;
         this.feedIndex += 1;
         fed += 1;
       }
@@ -15000,7 +15040,47 @@ H264WasmPlayer.prototype.pause = function () {
   if (this.state === "playing") this.setState("paused");
 };
 H264WasmPlayer.prototype.seek = function (seconds) {
-  if (this.destroyed || !this._playlist) return;
+  if (this.destroyed || !this._playlist && !this._mp4Mode) return;
+  /* v78(id78)：MP4 整集快进——数据全在内存，原地重定位（与 HevcFallbackPlayer.seek
+     同款，不走 _playlist 的跳段重载）。 */
+  if (this._mp4Mode) {
+    if (!this.aus.length) return;
+    var target = Math.max(0, Math.min(seconds, this.durationSec || 0));
+    var r = findSeekSync(this.ptsSorted, this.displayOrder, this.isSync, this.displayIndexOf, target);
+    if (this.hevcDecoder) { try { this.hevcDecoder.flush(); } catch (e) {} }
+    this.frameQueue = []; this._fedDisp = [];
+    this.displayCounter = r.displayRank;
+    this.feedIndex = r.syncDecode;
+    this._flushed = false;
+    this.fedDisplayPts = this.displayCounter > 0 ? (this.ptsSorted[this.displayCounter - 1] || 0) : 0;
+    this._seekTargetPts = target;
+    this._pendingAudioSeek = target;
+    this._pendingAudioSeekAt = performance.now();
+    if (this.paramSets && this.hevcDecoder) { try { this.hevcDecoder.feed(this.paramSets); } catch (e) {} }
+    if (this.audio && !this.audioFailed) {
+      try { this.audio.pause(); } catch (e) {}
+      var _p80m = this, _s80m = this.loadSeq;
+      setTimeout(function () {
+        if (_s80m === _p80m.loadSeq && !_p80m.destroyed && _p80m.audio && !_p80m.audio.error) _p80m.audioFailed = false;
+      }, 0);
+    }
+    this.clockBase = target;
+    this.clockStart = performance.now();
+    if (this._buffering) {
+      this._buffering = false;
+      if (this.events.onBuffering) this.events.onBuffering(false);
+    }
+    if (this.state === "paused" || this.state === "ready") {
+      var fed = 0;
+      while (this.feedIndex < this.aus.length && fed < 8) {
+        if (!this.feedAu(this.feedIndex)) break;
+        this.feedIndex += 1;
+        fed += 1;
+      }
+      this.displayTick();
+    }
+    return;
+  }
   var target = Math.max(0, Math.min(seconds, this.durationSec || 0));
   /* v76：快进到已取数据内——原地重定位（旧逻辑，S2 对照 0ms 错误内容）。
      快进到前沿之外——绝不能原地定位（旧逻辑的 bug：时钟钉在目标、画面播前沿旧内容、
@@ -15162,6 +15242,105 @@ H264WasmPlayer.prototype.destroy = function () {
   this.frameQueue = [];
 };
 
+/* v78(id78)：统一 WASM 引擎——MP4 整集入口（与 load() 的 TS 流式入口同款，
+   共用 feedAu/displayTick/clock/音频管线；HevcFallbackPlayer.prototype.load
+   的整集 MP4 路已并进这里，那边已删）。只解 HEVC（libde265 单例，与
+   HevcFallbackPlayer 共用，getHevcDecoder 缓存）；非 HEVC 时 demuxVideo
+   抛 NOT_HEVC_SENTINEL，调用方切原生（H.264 的 MP4 本来就走原生）。
+   整集先下完再解（与旧回落同款）；取流 15 秒超时（fetchBytes 同款）。 */
+H264WasmPlayer.prototype.loadMp4 = async function (url, opts) {
+  if (this.destroyed) throw new Error("播放器已销毁");
+  opts = opts || {};
+  var seq = ++this.loadSeq;
+  var self = this;
+  if (this._fetchAbort) { try { this._fetchAbort.abort(); } catch (e) {} }
+  var fetchSignal = null;
+  if (typeof AbortController !== "undefined") {
+    this._fetchAbort = new AbortController();
+    fetchSignal = this._fetchAbort.signal;
+  }
+  this._m3u8Url = "";
+  this.setState("loading");
+  this.resetEpisode();
+  this.prepareAudioEarly();
+  this._mp4Mode = true;
+  this._streamDone = true; /* 整集在手，没有“边下边播”的未完态。 */
+  var diagPhase = "fetch";
+  try {
+    /* 整集直连（segIdx 传 -1：不走同步桥，只直连 + 15 秒超时，与旧回落同款）。 */
+    var bytes = await this.fetchBytes(url, -1, fetchSignal);
+    if (seq !== this.loadSeq || this.destroyed) return null;
+    /* v78(id78)：demuxVideo/demuxAudio 是从 HevcFallbackPlayer 借来的，要 ArrayBuffer
+       （mp4box appendBuffer 里 new DataView）；H264WasmPlayer.fetchBytes 给的是
+       Uint8Array（旧回落自己的 fetchBytes 给 ArrayBuffer）——这里转一下，
+       不改 fetchBytes（TS 路要 Uint8Array）。 */
+    var ab78 = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    if (typeof genDiagSet === "function") genDiagSet("fetch", "ok", "直连 · 已取回 " + (bytes.byteLength / 1048576).toFixed(1) + " MB");
+    diagPhase = "demux";
+    this.demuxVideo(ab78);
+    if (seq !== this.loadSeq || this.destroyed) return null;
+    if (typeof genDiagSet === "function") genDiagSet("decode", "ok", this.videoCodec + " · " + this.videoW + "x" + this.videoH + " · 样本 " + this.samples.length + " 个");
+    diagPhase = "audio";
+    var audioSegs = this.demuxAudio(ab78);
+    diagPhase = "wasm";
+    /* demuxVideo 定的编码是 mp4box 的串（hvc1/hev1）；引擎内统一记 "hevc"。 */
+    this.videoCodec = "hevc";
+    this.hevcDecoder = await getHevcDecoder();
+    if (seq !== this.loadSeq || this.destroyed) return null;
+    if (typeof genDiagSet === "function") genDiagSet("wasm", "ok", "libde265 HEVC 已加载");
+    /* v78(id78)：与 load() 同款——即使 HEVC 也建一个 OpenH264 解码器：decodeLoop 与
+       feedAu 的入口门是 decoderPtr，不建它 MP4 路永远喂不进帧（音频独播到 ended）。 */
+    this.h264Api = await getH264Decoder();
+    if (seq !== this.loadSeq || this.destroyed) return null;
+    this.decoderPtr = this.h264Api.create();
+    if (!this.decoderPtr) throw new Error("OpenH264 解码器创建失败");
+    this.hevcDecoder.flush();
+    if (this.paramSets) this.hevcDecoder.feed(this.paramSets);
+    /* 建 AU 表（与 TS 的 aus[] 同形：decode 序，AnnexB，ptsSec，sync，nalType）。 */
+    this.aus = [];
+    for (var i = 0; i < this.samples.length; i++) {
+      var s = this.samples[i];
+      var ab = annexBFromSample(s.data);
+      this.aus.push({ data: ab, ptsSec: (s.cts || 0) / this.timescale, sync: !!s.is_sync, nalType: hevcFirstVclType(ab) });
+    }
+    this.isSync = this.samples.map(function (s) { return !!s.is_sync; });
+    this._maxPts = this.ptsSorted.length ? this.ptsSorted[this.ptsSorted.length - 1] : 0;
+    this.attachAudioSegments(audioSegs.init, audioSegs.media);
+    if (!this.renderer) this.renderer = new HevcCanvasRenderer(this.canvas);
+    this.setState("ready");
+    this._started = true;
+    this.startLoops();
+    return { width: this.videoW || 0, height: this.videoH || 0, duration: this.durationSec, sizeBytes: bytes.byteLength, codec: this.videoCodec };
+  } catch (e) {
+    if (seq !== this.loadSeq || this.destroyed) return null;
+    var m = e instanceof Error ? e.message : String(e);
+    if (typeof genDiagFail === "function") {
+      if (diagPhase === "wasm") genDiagFail("wasm", e);
+      else if (diagPhase === "fetch") genDiagFail("fetch", e);
+      else genDiagFail("decode", e);
+    }
+    this.setState("error", m);
+    if (this.events.onError) this.events.onError(m);
+    throw e;
+  }
+};
+
+/* v78(id78)：取 AnnexB 字节里第一个 VCL NAL 的类型（0-31），供自适应跳帧认 TRAIL_N。
+   非 VCL（AUD/SEI/参数集）跳过继续找；找不到回 -1。 */
+function hevcFirstVclType(annexB) {
+  for (var i = 0; i + 3 < annexB.length; i++) {
+    var hdr = -1;
+    if (annexB[i] === 0 && annexB[i + 1] === 0 && annexB[i + 2] === 1) hdr = i + 3;
+    else if (annexB[i] === 0 && annexB[i + 1] === 0 && annexB[i + 2] === 0 && annexB[i + 3] === 1) hdr = i + 4;
+    if (hdr >= 0) {
+      var t = (annexB[hdr] >> 1) & 0x3f;
+      if (t <= 31) return t;
+      i = hdr;
+    }
+  }
+  return -1;
+}
+
 function getH264Player() {
   var canvas = $("fbCanvas");
   if (!canvas) return null;
@@ -15180,6 +15359,148 @@ function getH264Player() {
     player.h264 = new H264WasmPlayer(canvas, dispatch);
   }
   return player.h264;
+}
+
+/* v78(id78)：统一播放入口——单一分流点（此前分流散在 loadCurrentEpisode /
+   genPlayDirectUrl / cmsLoadCurrentEpisode / onVideoError 四处，各走各的）：
+   按容器 + 编码选引擎，不再按源分流。m3u8 一律 WASM；mp4 先探编码：
+   HEVC 且原生能解 → 原生 + 看门狗；HEVC 且原生不能解 → 统一 WASM（loadMp4）；
+   H.264 或探不到 → 原生 + 看门狗（原生失败/卡住再由 onVideoError/看门狗切 WASM）。
+   sources 是播址数组（星芽多源、其余单源），播 sources[player.srcIdx]。 */
+function unifiedPlay(sources, token) {
+  var url = (sources && sources[player.srcIdx]) || (sources && sources[0]) || "";
+  player.sources = sources || [];
+  if (!url) {
+    if (typeof genDiagFail === "function") genDiagFail("epaddr", "这集没有播址");
+    player.playError = "这集没有播址";
+    renderCenter();
+    return Promise.resolve();
+  }
+  if (typeof genDiagSet === "function") {
+    genDiagSet("epaddr", "ok", (cmsIsHlsUrl(url) ? "m3u8" : "mp4") + " · " + genDiagHost(url));
+    genDiagSet("fetch", "run", "取流中…");
+  }
+  if (cmsIsHlsUrl(url)) {
+    if (typeof genDiagSet === "function") {
+      genDiagSetName("wasm", "⑤ WASM 加载");
+      genDiagSetName("decode", "⑥ 解码（H.264 清单·分片）");
+      genDiagSetName("fetchAll", "⑦ 取回整集");
+      genDiagSet("fetch", "run", "清单拉取中…");
+    }
+    setMode("fallback");
+    return startH264Wasm(url, token);
+  }
+  /* mp4：探编码再定引擎（Range 取头 256KB 探 moov，不下整集）。 */
+  var h264 = getH264Player();
+  var probe = h264 ? h264.probeCodec(url) : Promise.resolve(null);
+  return Promise.resolve(probe).then(function (codec) {
+    if (token !== player.loadToken) return;
+    var isHevc = !!codec && /^(hvc1|hev1)/i.test(codec);
+    if (isHevc && !canPlayHevcNative()) {
+      if (typeof genDiagSet === "function") genDiagSet("fetch", "run", "直连取流中…");
+      setMode("fallback");
+      return startUnifiedMp4(url, token);
+    }
+    if (typeof genDiagSet === "function") {
+      genDiagSet("fetch", "run", "原生直连取流中…");
+      genDiagSet("wasm", "skip", "原生播放，不走 WASM");
+      genDiagSet("fetchAll", "skip", "原生边下边播，不取整集");
+    }
+    setMode("native");
+    loadNative();
+  }).catch(function () {
+    if (token !== player.loadToken) return;
+    setMode("native");
+    loadNative();
+  });
+}
+
+/* v78(id78)：统一 WASM 入口——原生失败/卡住时的唯一回落点（onVideoError 与
+   原生看门狗都走这里，不再各写一套）：m3u8 → TS WASM，mp4 → MP4 WASM。 */
+function unifiedPlayWasm(url, token) {
+  if (!url) return Promise.resolve();
+  if (cmsIsHlsUrl(url)) {
+    setMode("fallback");
+    return startH264Wasm(url, token);
+  }
+  setMode("fallback");
+  return startUnifiedMp4(url, token);
+}
+
+/* v78(id78)：统一 WASM 的 MP4 入口（startFallback 的继任者——startFallback 已删，
+   其整集 MP4 路并进 H264WasmPlayer.loadMp4）。非 HEVC 时 loadMp4 抛
+   NOT_HEVC_SENTINEL，只切一次原生（h264Redirect 守卫），防两边来回跳。 */
+function startUnifiedMp4(url, token) {
+  stopAllPlayers();
+  var h264 = getH264Player();
+  if (!h264) return Promise.resolve();
+  if (typeof genDiagSet === "function") genDiagSet("wasm", "run", "WASM 解码器加载中…");
+  return h264.loadMp4(url).then(function (info) {
+    if (token !== player.loadToken || !info) return;
+    player.duration = info.duration;
+    return h264.play().then(function () {
+      if (token === player.loadToken) setPlaying(true);
+    });
+  }).catch(function (e) {
+    if (token !== player.loadToken) return;
+    if (e instanceof Error && e.message === NOT_HEVC_SENTINEL) {
+      if (typeof genDiagSet === "function") {
+        genDiagSet("wasm", "skip", "非 HEVC，不加载 WASM");
+        genDiagSet("decode", "fail", "非 HEVC（如 H.264），回落解不了，切原生");
+        genDiagSet("fetchAll", "skip", "原生边下边播，不取整集");
+      }
+      if (!player.h264Redirect) {
+        player.h264Redirect = true;
+        player.loadState = "";
+        setMode("native");
+        loadNative();
+      } else {
+        if (typeof genDiagSet === "function") genDiagSet("play", "fail", "这一集原生也播不了（可能是地址过期），请回详情重进一次。");
+        player.playError = "这一集原生也播不了（可能是地址过期），请回详情重进一次。";
+        renderCenter();
+      }
+      return;
+    }
+    player.playError = e instanceof Error ? e.message : String(e);
+    renderCenter();
+  });
+}
+
+/* v78(id78)：原生看门狗。原生 <video> 解不了某编码时常常不发 error 事件，
+   只卡住不动（currentTime 不动、readyState 停在 HAVE_CURRENT_DATA），
+   onVideoError 永远等不到。看门狗每秒看一次进展：有数据却 10 秒无进展，
+   或 15 秒完全无进展（播出规则上限），即切 WASM。用户暂停/切集/切模式即停。 */
+var _nativeWatchdogTimer = null;
+function armNativeWatchdog(token) {
+  if (_nativeWatchdogTimer) { clearInterval(_nativeWatchdogTimer); _nativeWatchdogTimer = null; }
+  var startMs = performance.now();
+  var lastTime = -1, lastProgressMs = startMs;
+  _nativeWatchdogTimer = setInterval(function () {
+    var v = $("nativeVideo");
+    if (token !== player.loadToken || player.mode !== "native" || !v) {
+      clearInterval(_nativeWatchdogTimer); _nativeWatchdogTimer = null; return;
+    }
+    var paused = false;
+    try { paused = v.paused; } catch (e) { paused = true; }
+    if (paused) { lastTime = -1; lastProgressMs = performance.now(); return; }
+    var t = 0;
+    try { t = v.currentTime || 0; } catch (e) { t = 0; }
+    if (lastTime < 0) { lastTime = t; return; }
+    if (t > lastTime + 0.1) { lastTime = t; lastProgressMs = performance.now(); return; }
+    var now = performance.now();
+    var rs = 0;
+    try { rs = v.readyState || 0; } catch (e) { rs = 0; }
+    var stalledLong = (now - lastProgressMs >= 10000 && rs >= 2) || (now - lastProgressMs >= 15000);
+    if (!stalledLong) return;
+    clearInterval(_nativeWatchdogTimer); _nativeWatchdogTimer = null;
+    if (token !== player.loadToken || player.mode !== "native") return;
+    if (typeof genDiagSet === "function") genDiagSet("play", "run", "原生 " + Math.round((now - startMs) / 1000) + " 秒无进展，切 WASM 软解…");
+    player.playError = "";
+    unifiedPlayWasm(player.sources[player.srcIdx] || "", token);
+  }, 1000);
+}
+function disarmNativeWatchdog() {
+  if (_nativeWatchdogTimer) { clearInterval(_nativeWatchdogTimer); _nativeWatchdogTimer = null; }
 }
 
 function startH264Wasm(url, token) {
@@ -16027,76 +16348,6 @@ HevcFallbackPlayer.prototype.kickAudio = function () {
         if (self.events.onAudio) self.events.onAudio("failed", "音频起播失败：" + (name || "未知"));
       }
     });
-  }
-};
-
-HevcFallbackPlayer.prototype.load = async function (sources) {
-  if (this.destroyed) throw new Error("播放器已销毁");
-  var seq = ++this.loadSeq;
-  var self = this;
-  this.setState("loading");
-  this.resetEpisode();
-  this.prepareAudioEarly();
-  /* v70：通用诊断——编码探测（⑥）与取流（④/⑦）的观测点；diagPhase 记失败落在取流/解包/WASM 哪一段。 */
-  var diagPhase = "fetch";
-  for (var u = 0; u < sources.length; u++) {
-    if (!sources[u]) continue;
-    var codec = await this.probeCodec(sources[u]);
-    if (codec) {
-      if (!/^(hvc1|hev1)/i.test(codec)) { this.resetEpisode(); throw new Error(NOT_HEVC_SENTINEL); }
-      if (typeof genDiagSet === "function") genDiagSet("decode", "run", "编码 " + codec + " · 探 moov…");
-      break;
-    }
-    break; /* 探不到就走完整下载再判 */
-  }
-  var bytes = null, lastErr = "";
-  for (var i = 0; i < sources.length; i++) {
-    if (!sources[i]) continue;
-    try { bytes = await this.fetchBytes(sources[i]); break; }
-    catch (e) { lastErr = e instanceof Error ? e.message : String(e); }
-    if (seq !== this.loadSeq || this.destroyed) return null;
-  }
-  if (!bytes) {
-    /* 独立阅读器没有服务端代理：直连失败就如实报错，不静默、不编数据。 */
-    var msg = "视频取不回来：" + (lastErr || "直连失败");
-    if (typeof genDiagFail === "function") genDiagFail("fetch", msg);
-    this.setState("error", msg);
-    if (this.events.onError) this.events.onError(msg);
-    throw new Error(msg);
-  }
-  if (typeof genDiagSet === "function") {
-    genDiagSet("fetch", "ok", "直连 · 已取回 " + (bytes.byteLength / 1048576).toFixed(1) + " MB");
-    genDiagSet("fetchAll", "ok", "已取回 " + (bytes.byteLength / 1048576).toFixed(1) + " MB");
-  }
-  diagPhase = "demux";
-  var sizeBytes = bytes.byteLength;
-  try {
-    this.demuxVideo(bytes);
-    if (typeof genDiagSet === "function") genDiagSet("decode", "ok", this.videoCodec + " · " + this.videoW + "x" + this.videoH + " · 样本 " + this.samples.length + " 个");
-    diagPhase = "audio";
-    var audioSegs = this.demuxAudio(bytes);
-    diagPhase = "wasm";
-    this.decoder = await getHevcDecoder();
-    if (typeof genDiagSet === "function") genDiagSet("wasm", "ok", "WASM 解码器已加载");
-    if (seq !== this.loadSeq || this.destroyed) return null;
-    this.decoder.flush();
-    if (this.paramSets) this.decoder.feed(this.paramSets);
-    this.attachAudioSegments(audioSegs.init, audioSegs.media);
-    if (!this.renderer) this.renderer = new HevcCanvasRenderer(this.canvas);
-    this.setState("ready");
-    this.startLoops();
-    return { width: this.videoW, height: this.videoH, duration: this.durationSec, sizeBytes: sizeBytes, codec: this.videoCodec };
-  } catch (e) {
-    if (e instanceof Error && e.message === NOT_HEVC_SENTINEL) { this.resetEpisode(); throw e; }
-    var m = e instanceof Error ? e.message : String(e);
-    /* v70：通用诊断——按 diagPhase 把失败记到对应步（解包/音频归解码，WASM 加载失败记第 ⑤ 步）。 */
-    if (typeof genDiagFail === "function") {
-      if (diagPhase === "wasm") genDiagFail("wasm", e);
-      else genDiagFail("decode", e);
-    }
-    this.setState("error", m);
-    if (this.events.onError) this.events.onError(m);
-    throw e;
   }
 };
 
@@ -17454,51 +17705,11 @@ function getFallbackPlayer() {
    停谁：回落 destroy、H264 destroy、原生 video pause。红果流式会话
    由 hgLoadCurrentEpisode 自己的 hgStopStream() 停，这里不动。 */
 function stopAllPlayers() {
+  disarmNativeWatchdog();
   if (player.fallback) { try { player.fallback.destroy(); } catch (e) {} player.fallback = null; }
   if (player.h264) { try { player.h264.destroy(); } catch (e) {} player.h264 = null; }
   var _nv = $("nativeVideo");
   if (_nv && !_nv.paused) { try { _nv.pause(); } catch (e) {} }
-}
-
-function startFallback(srcs, token) {
-  if (srcs && srcs.some(function (u) { return cmsIsHlsUrl(u); })) return Promise.resolve();
-  /* v79：切到 HEVC 回落时停掉所有旧后端（案卷 id 31）——只停 H264 不够，
-     原生 video 也会继续出声（S2c 复现）。 */
-  stopAllPlayers();
-  var fb = getFallbackPlayer();
-  if (!fb) return Promise.resolve();
-  /* v70：通用诊断第 ⑤ 步——WASM 解码器开始加载（完成记在 fb.load 里 getHevcDecoder 之后）。 */
-  if (typeof genDiagSet === "function") genDiagSet("wasm", "run", "WASM 解码器加载中…");
-  return fb.load(srcs).then(function (info) {
-    if (token !== player.loadToken || !info) return;
-    player.duration = info.duration;
-    return fb.play().then(function () {
-      if (token === player.loadToken) setPlaying(true);
-    });
-  }).catch(function (e) {
-    if (token !== player.loadToken) return;
-    if (e instanceof Error && e.message === NOT_HEVC_SENTINEL) {
-      /* 这集不是 HEVC（如 H.264）：回落解不了，交回原生 <video>。只切一次，防两边来回跳。 */
-      if (typeof genDiagSet === "function") {
-        genDiagSet("wasm", "skip", "非 HEVC，不加载 WASM");
-        genDiagSet("decode", "fail", "非 HEVC（如 H.264），回落解不了，切原生");
-        genDiagSet("fetchAll", "skip", "原生边下边播，不取整集");
-      }
-      if (!player.h264Redirect) {
-        player.h264Redirect = true;
-        player.loadState = "";
-        setMode("native");
-        loadNative();
-      } else {
-        if (typeof genDiagSet === "function") genDiagSet("play", "fail", "这一集原生也播不了（可能是地址过期），请回详情重进一次。");
-        player.playError = "这一集原生也播不了（可能是地址过期），请回详情重进一次。";
-        renderCenter();
-      }
-      return;
-    }
-    player.playError = e instanceof Error ? e.message : String(e);
-    renderCenter();
-  });
 }
 
 /* v28：原生路默认静音起播 + 自动取消静音（与 WASM 回落路 v23/v24/v25 同款）。
@@ -17535,6 +17746,9 @@ function loadNative() {
   /* v28：原生默认静音起播 + 同步自动解音（nativeKickPlay），手势过期也不被拦。 */
   var p = nativeKickPlay(v);
   if (p) p.catch(function () { player.needGesture = true; renderCenter(); });
+  /* v78(id78)：原生看门狗——原生解码失败常常不触发 error 事件（HEVC 在
+     不支持的设备上只卡住不动），onVideoError 永远等不到；8/15 秒无进展即切 WASM。 */
+  armNativeWatchdog(player.loadToken);
 }
 
 function loadCurrentEpisode() {
@@ -17578,18 +17792,8 @@ function loadCurrentEpisode() {
     return Promise.resolve();
   }
   genDiagSet("epaddr", "ok", "共 " + player.sources.length + " 个源 · " + genDiagHost(player.sources[0]));
-  var useFallback = !canPlayHevcNative();
-  if (useFallback) {
-    genDiagSet("fetch", "run", "直连取流中…");
-    setMode("fallback");
-    return startFallback(player.sources, token);
-  }
-  genDiagSet("fetch", "run", "原生直连取流中…");
-  genDiagSet("wasm", "skip", "原生播放，不走 WASM");
-  genDiagSet("fetchAll", "skip", "原生边下边播，不取整集");
-  setMode("native");
-  loadNative();
-  return Promise.resolve();
+  /* v78(id78)：星芽分流并进统一入口（按容器 + 编码选引擎，不再先判原生能力）。 */
+  return unifiedPlay(player.sources, token);
 }
 
 /* v4：播完自动放下一集（原生 + WASM 回落两路都走这里）；已是最后一集则提示，不循环。 */
@@ -17730,6 +17934,7 @@ function playEpisode(index, opts) {
 }
 
 function exitPlayer() {
+  disarmNativeWatchdog();
   player.loadToken++;
   hgStopStream(); /* v14：停流式会话（不留后台下载）+ 拆 MSE */
   hgRevokeBlob();
@@ -17794,19 +17999,14 @@ function onVideoError() {
     player.playError = "原生播不了这一集（可能是地址过期）；点集数重播会重新取地址。";
     renderCenter(); return;
   }
-  if (player.detail && player.detail.generic && cmsIsHlsUrl(player.sources[player.srcIdx] || "")) {
-    /* v71：通用源 m3u8 不再走 HLS——原生失败切 H264 WASM 软解；已在 WASM 路上时不再重建。 */
-    if (player.mode === "fallback") return;
-    setMode("fallback");
-    startH264Wasm(player.sources[player.srcIdx] || "", player.loadToken);
-    return;
-  }
+  /* v78(id78)：原生失败统一回落（红果/酷短剧分支在上，不动）：先换下一个源，
+     没有下一个源就切 WASM（m3u8→TS，mp4→MP4）；WASM 也播不了才报错。
+     h264Redirect 守卫：WASM 判了非 HEVC 才切回原生，只切一次，防来回跳。 */
   if (player.srcIdx + 1 < player.sources.length) {
     player.srcIdx += 1;
     /* v70：通用诊断——换源重取，第 ④ 步重记 run。 */
     if (typeof genDiagSet === "function") genDiagSet("fetch", "run", "换源直连取流中…");
-    loadNative();
-    return;
+    return unifiedPlay(player.sources, player.loadToken);
   }
   if (player.h264Redirect) {
     if (typeof genDiagSet === "function") genDiagSet("play", "fail", "原生播不了这一集（可能是地址过期）；WASM 回落只解 HEVC。");
@@ -17822,8 +18022,7 @@ function onVideoError() {
     genDiagSet("fetchAll", "run", "取流中…");
   }
   player.playError = "";
-  setMode("fallback");
-  startFallback(player.sources, player.loadToken);
+  return unifiedPlayWasm(player.sources[player.srcIdx] || "", player.loadToken);
 }
 
 function bindPlayer() {
@@ -19238,6 +19437,28 @@ function genExtractMediaUrl(s) {
    先预取 MY_URL（该集地址去掉标记）：一是供 getResCode()，二是供
    fetch(input) 同步返回（__syncFetch）——规则里 `String(fetch(input))`
    这种同步写法靠它。预取失败不致命，照常跑 fn，失败时优先报取数失败。 */
+/* v78(id78)：已签地址缓存（签流 429 用）——键 = 源 + 详情地址 + LAZY 标记 + 规则变量指纹；
+   值 = {url, at}；110 分钟内复用（已签地址 2 小时有效，留 10 分钟余量）。
+   变量指纹防切线路拿到旧地址：切线路改了规则变量，指纹变了即失效重签。 */
+var __lazyAddrCache78 = {};
+function __lazyVarsFp78(vars) {
+  try {
+    var keys = Object.keys(vars || {}).sort();
+    var parts = [];
+    for (var i = 0; i < keys.length; i++) {
+      var v = vars[keys[i]];
+      parts.push(keys[i] + "=" + (typeof v === "string" ? v : JSON.stringify(v)));
+    }
+    return parts.join("&");
+  } catch (e) { return ""; }
+}
+/* v78(id78)：签流 429 的明示文案（可单测：genLazy429Message78("HTTP 429")）。
+   15–20 分钟是沙箱 curl 实测的 retry_after（约 19 分钟），不是编的。 */
+function genLazy429Message78(msg) {
+  if (/429/.test(String(msg || ""))) return "签流限流（429）：该出口暂时被限，请稍后再点（一般约 15–20 分钟后恢复），或切 VPN/WiFi 换个出口";
+  return msg;
+}
+
 function genRunLazy(st, cap, baseUrl) {
   var fetchErr = null;
   var rc = genRuleCtx(st);
@@ -19293,25 +19514,8 @@ function genRunLazy(st, cap, baseUrl) {
 function genPlayDirectUrl(url, token) {
   player.sources = [url];
   player.srcIdx = 0;
-  /* v70：通用诊断——通用源第 ③ 步记 ok，第 ④ 步进取流。 */
-  if (typeof genDiagSet === "function") { genDiagSet("epaddr", "ok", (cmsIsHlsUrl(url) ? "m3u8" : "mp4") + " · " + genDiagHost(url)); genDiagSet("fetch", "run", "取流中…"); }
-  if (cmsIsHlsUrl(url)) {
-    /* v71：m3u8 走 H264 WASM（与星芽 WASM 路同款八步：⑤ WASM 加载 ⑥ 解码 ⑦ 取回整集）。 */
-    if (typeof genDiagSet === "function") {
-      genDiagSetName("wasm", "⑤ WASM 加载");
-      genDiagSetName("decode", "⑥ 解码（H.264 清单·分片）");
-      genDiagSetName("fetchAll", "⑦ 取回整集");
-      genDiagSet("fetch", "run", "清单拉取中…");
-    }
-    setMode("fallback");
-    return startH264Wasm(url, token);
-  }
-  /* 直链 mp4 先走原生（多数是 H.264）；原生播不了（HEVC 且设备不支持）
-     时 onVideoError 会回落 WASM。 */
-  if (typeof genDiagSet === "function") { genDiagSet("wasm", "skip", "原生播放，不走 WASM"); genDiagSet("fetchAll", "skip", "原生边下边播，不取整集"); }
-  setMode("native");
-  loadNative();
-  return Promise.resolve();
+  /* v78(id78)：直链分流并进统一入口（m3u8→WASM，mp4 探编码再定引擎）。 */
+  return unifiedPlay(player.sources, token);
 }
 /* 通用源点集：直链直接播；带 [LAZY:n] 标记的先跑 lazyRule() 取址再播；
    带 [RULE:n] 或非直链的明报原因，不静默。 */
@@ -19344,6 +19548,15 @@ function genLoadCurrentEpisode(token) {
       renderCenter();
       return Promise.resolve();
     }
+    /* v78(id78)：已签地址缓存——签流接口按出口限流（429），已签地址 2 小时有效，
+       同一集 110 分钟内复用，不再每次点集都重签（越点越限）。键含规则变量指纹，
+       切线路（变量变了）即失效重签，不会拿到旧线路的地址。 */
+    var cacheKey78 = src.id + "|" + (marker.base || "") + "|LAZY:" + marker.id + "|vars:" + __lazyVarsFp78(st.vars);
+    var cached78 = __lazyAddrCache78[cacheKey78];
+    if (cached78 && (Date.now() - cached78.at) < 110 * 60 * 1000 && genIsDirectUrl(cached78.url)) {
+      if (typeof genDiagSet === "function") genDiagSet("epaddr", "ok", "复用已签地址 · " + genDiagHost(cached78.url));
+      return genPlayDirectUrl(cached78.url, token);
+    }
     player.loadState = "正在取播址…";
     renderCenter();
     /* v70：通用诊断——通用源 lazy 取址进第 ③ 步 run。 */
@@ -19358,13 +19571,15 @@ function genLoadCurrentEpisode(token) {
         renderCenter();
         return;
       }
+      __lazyAddrCache78[cacheKey78] = { url: clean, at: Date.now() };
       player.loadState = "";
       return genPlayDirectUrl(clean, token);
     }).catch(function (e) {
       if (token !== player.loadToken) return;
-      if (typeof genDiagFail === "function") genDiagFail("epaddr", e);
+      var msg78 = genLazy429Message78(e instanceof Error ? e.message : String(e));
+      if (typeof genDiagFail === "function") genDiagFail("epaddr", msg78);
       player.loadState = "";
-      player.playError = "取播址失败：" + (e instanceof Error ? e.message : String(e));
+      player.playError = "取播址失败：" + msg78;
       renderCenter();
     });
   }
@@ -21135,30 +21350,8 @@ function cmsLoadCurrentEpisode(token) {
     return Promise.resolve();
   }
   if (typeof genDiagSet === "function") genDiagSet("epaddr", "ok", (cmsIsHlsUrl(url) ? "m3u8" : "mp4") + " · " + genDiagHost(url));
-  if (cmsIsHlsUrl(url)) {
-    /* v71：CMS m3u8 走 H264 WASM（与星芽 WASM 路同款八步：⑤ WASM 加载 ⑥ 解码 ⑦ 取回整集）。 */
-    if (typeof genDiagSet === "function") {
-      genDiagSetName("wasm", "⑤ WASM 加载");
-      genDiagSetName("decode", "⑥ 解码（H.264 清单·分片）");
-      genDiagSetName("fetchAll", "⑦ 取回整集");
-      genDiagSet("fetch", "run", "清单拉取中…");
-    }
-    setMode("fallback");
-    return startH264Wasm(url, token);
-  }
-  var useFallback = !canPlayHevcNative();
-  if (useFallback) {
-    if (typeof genDiagSet === "function") genDiagSet("fetch", "run", "直连取流中…");
-    setMode("fallback"); return startFallback(player.sources, token);
-  }
-  if (typeof genDiagSet === "function") {
-    genDiagSet("fetch", "run", "原生直连取流中…");
-    genDiagSet("wasm", "skip", "原生播放，不走 WASM");
-    genDiagSet("fetchAll", "skip", "原生边下边播，不取整集");
-  }
-  setMode("native");
-  loadNative();
-  return Promise.resolve();
+  /* v78(id78)：CMS 分流并进统一入口（按容器 + 编码选引擎，不再先判原生能力）。 */
+  return unifiedPlay(player.sources, token);
 }
 
 /* ---------------- 酷短剧（酷我，Thomas喲，group 6短剧） ----------------
