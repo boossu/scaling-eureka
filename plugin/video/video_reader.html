@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 91;
+var PLUGIN_VERSION = 92;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -19088,12 +19088,23 @@ function genRunJs(st, code, ctx) {
   var resCode = "";
   var fetchErr = null;
   var rc = genRuleCtx(st);
-  var preP = url
-    ? sandboxFetchText(url, { timeoutMs: 25000 }).then(function (t) { resCode = t; }).catch(function (e) { fetchErr = e; })
+  /* id62: 入口预取（通用，不写源名/域名）。主线程先取一次真实地址（带 Referer，能过入门），
+     正文经 syncFetch 同步喂给 Worker——Worker 内同步 XHR 不带 Referer/Cookie，直接取会被入门拦。
+     占位符里的 host 由 preRule 的 config 定（主线程经 lastConfig 读，与规则自身的替换同值同法）。 */
+  var cfg = (typeof HikerSandbox.lastConfig === "function") ? (HikerSandbox.lastConfig() || {}) : {};
+  var host = (cfg && typeof cfg.host === "string") ? cfg.host : "";
+  var fetchUrl = url;
+  if (host && url.indexOf("hiker://empty##") >= 0) fetchUrl = url.replace("hiker://empty##", host);
+  var syncFetch = {};
+  var preP = fetchUrl
+    ? sandboxFetchText(fetchUrl, { timeoutMs: 25000 }).then(function (t) {
+        resCode = t;
+        if (t) { syncFetch[fetchUrl] = t; if (fetchUrl !== url) syncFetch[url] = t; }
+      }).catch(function (e) { fetchErr = e; })
     : Promise.resolve();
   return preP.then(function () {
     return HikerSandbox.run(code, st.vars, 30000, {
-      MY_URL: url, MY_PAGE: ctx.page || 1, KEY: ctx.key || "", resCode: resCode,
+      MY_URL: url, MY_PAGE: ctx.page || 1, KEY: ctx.key || "", resCode: resCode, syncFetch: syncFetch,
       MY_RULE: rc.MY_RULE, MY_KEY: ctx.key || "", pages: rc.pages,
       items: st.items || {}, params: ctx.params || {}
     });
@@ -20539,7 +20550,7 @@ var HikerSandbox = (function () {
     "function setResult(v) {",
     "  if (__done[__runId]) return;",
     "  __done[__runId] = true;",
-    "  self.postMessage({ type: \"result\", id: __runId, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, refresh: __refresh });",
+    "  self.postMessage({ type: \"result\", id: __runId, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, refresh: __refresh, config: config });",
     "}",
     "function $(sel) {",
     "  function cap(kind, fn) {",
@@ -20589,7 +20600,7 @@ var HikerSandbox = (function () {
     "      r.then(function (v) {",
     "        if (__done[m.id]) return;",
     "        __done[m.id] = true;",
-    "        self.postMessage({ type: \"result\", id: m.id, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, refresh: __refresh });",
+    "        self.postMessage({ type: \"result\", id: m.id, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, refresh: __refresh, config: config });",
     "      }, function (err) {",
     "        if (__done[m.id]) return;",
     "        __done[m.id] = true;",
@@ -20597,7 +20608,7 @@ var HikerSandbox = (function () {
     "      });",
     "    } else if (!__done[m.id]) {",
     "      __done[m.id] = true;",
-    "      self.postMessage({ type: \"result\", id: m.id, ok: true, value: (r === undefined ? null : r), captured: __captured, vars: __vars, items: __items, refresh: __refresh });",
+    "      self.postMessage({ type: \"result\", id: m.id, ok: true, value: (r === undefined ? null : r), captured: __captured, vars: __vars, items: __items, refresh: __refresh, config: config });",
     "    }",
     "  } catch (err) {",
     "    if (__done[m.id]) return;",
@@ -20721,7 +20732,7 @@ var HikerSandbox = (function () {
     "self.postMessage({ type: \"ready\" });"
   ].join("\n");
   var worker = null, seq = 0, pending = {}, ready = false, readyWaiters = [];
-  var lastCaptured = {}, lastVars = null, lastItems = null, lastRefresh = false; /* v36 P3 */
+  var lastCaptured = {}, lastVars = null, lastItems = null, lastRefresh = false, lastConfig = null; /* v36 P3, id62: config 回传（preRule 定下的 host 等） */
   function ensure() {
     if (worker) return worker;
     var blob = new Blob([WORKER_SRC + "\nvar Packages = (" + __v36PackagesShim.toString() + ")();"], { type: "text/javascript" }); /* v36 P3：Packages 垫片（同步 AES-GCM）拼进 Worker。 */
@@ -20745,7 +20756,7 @@ var HikerSandbox = (function () {
         if (!pr) return;
         delete pending[m.id];
         clearTimeout(pr.timer);
-        if (m.ok) { lastCaptured = m.captured || {}; lastVars = m.vars || null; lastItems = m.items || null; lastRefresh = !!m.refresh; }
+        if (m.ok) { lastCaptured = m.captured || {}; lastVars = m.vars || null; lastItems = m.items || null; lastRefresh = !!m.refresh; lastConfig = m.config || null; }
         if (m.ok) pr.resolve(m.value); else pr.reject(new Error(m.error || "沙箱执行失败"));
         return;
       }
@@ -20780,7 +20791,7 @@ var HikerSandbox = (function () {
     ensure();
     var id = ++seq;
     var ms = timeoutMs || 30000;
-    lastCaptured = {}; lastVars = null; lastItems = null; lastRefresh = false;
+    lastCaptured = {}; lastVars = null; lastItems = null; lastRefresh = false; lastConfig = null;
     return whenReady().then(function () {
       return new Promise(function (resolve, reject) {
         var timer = setTimeout(function () {
@@ -20803,7 +20814,8 @@ var HikerSandbox = (function () {
     lastCaptured: function () { return lastCaptured; },
     lastVars: function () { return lastVars; },
     lastItems: function () { return lastItems; },
-    lastRefresh: function () { return lastRefresh; } };
+    lastRefresh: function () { return lastRefresh; },
+    lastConfig: function () { return lastConfig; } };
 })();
 
 /* ---------------- 清单 ---------------- */
