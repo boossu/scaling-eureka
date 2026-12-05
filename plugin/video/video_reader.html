@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 97;
+var PLUGIN_VERSION = 98;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -15759,7 +15759,14 @@ HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
     audio.addEventListener("ended", function () { self.handleEnded(); });
     /* v73：见 clock() 注释——记音频是否在等数据（stall），供 clock() 判断。 */
     audio.addEventListener("waiting", function () { self._audioWaiting = true; });
-    audio.addEventListener("canplay", function () { self._audioWaiting = false; });
+    audio.addEventListener("canplay", function () {
+      self._audioWaiting = false;
+      /* v96(id70)：数据到了但元素还停着（起播 play 曾被拒）时再踢一次——
+         自动续播换集是全新 Audio 元素、无手势，play() 被拒后无重试即
+         永久无声。canplay 只在数据可用时触发，不会空转重播。 */
+      if (self.audio && !self.audioFailed && self.audio.paused &&
+          (self.state === "playing" || self.state === "ready")) self.kickAudio();
+    });
     audio.addEventListener("playing", function () {
       self._audioWaiting = false;
       if (!self.audioFailed && self.events.onAudio) self.events.onAudio("ok");
@@ -15833,35 +15840,37 @@ HevcFallbackPlayer.prototype.kickAudio = function () {
   if (!this.audio || this.audioFailed) return;
   var self = this;
   var a = this.audio; /* v32：catch 里用它，防拒到时已切集、误动新集元素 */
-  var p = a.play();
-  /* v25：play() 一发起就自动取消静音，不等 "playing" 事件——
-     手机 WebView 上 "playing" 要等首段音频数据到了才触发，数据慢时
-     自动解音跟着晚 ~15s（用户原话“自动解音太慢”）。play() 是静音
-     发起的（已放行），随后改 muted 属性不调 play()，不受手势策略
-     拦截（微测证实：同步解静音后元素继续播、blockCount 不涨，数据
-     一到即有声）。每集只自动一次，尊重用户显式静音（_fbUserMuted）。
-     "playing" 处理器保留作兜底。 */
-  if (!self._autoUnmuted && self.audio && self.audio.muted && !player._fbUserMuted) {
-    self._autoUnmuted = true;
-    self.audio.muted = false;
-    player.muted = false;
+  function autoUnmute() {
+    if (!self._autoUnmuted && self.audio && self.audio.muted && !player._fbUserMuted) {
+      self._autoUnmuted = true;
+      self.audio.muted = false;
+      player.muted = false;
+    }
   }
-  if (p) {
-    p.catch(function (e) {
+  var p = a.play();
+  if (p && p.then) {
+    /* v96(id70)：解音改在 play 承诺兑现时（真正起播）做，不在 play() 发
+       起后同步做。自动续播换集是全新 Audio 元素、无手势；手机 WebView
+       在数据到达、真正起播时按已解音状态重审手势策略，v25 的“静音
+       play 后立即同步解音”在该 WebView 上失效，play 被拒、下一集无声，
+       且之后没有任何重试，元素一直停在 paused、画面照播只没声。
+       兑现时解音与“playing”事件解音是同一时刻（数据一到即有声），
+       v25 的“自动解音太慢”不回归；每集只自动一次，尊重用户显式
+       静音（_fbUserMuted）。"playing" 处理器保留作兜底。 */
+    p.then(autoUnmute, function (e) {
       var name = e instanceof Error ? e.name : "";
       if (name === "NotAllowedError") {
         /* v32 兜底：只在 play() 真被手势策略拒了才跑，成功路一字不动，
-           手动路的 play() 有手势、不会拒到这里。静音重播一次再以属性解
-           音（v25 路，不调 play() 解音，不受手势策略拦）：复用的元素若
-           手机不认“解锁跟着元素走”，就靠这一手把声捞回来。用户显式静
-           音（_fbUserMuted）时不重播不解音；重播再失败才走 onNeedGesture。 */
+           手动路的 play() 有手势、不会拒到这里。静音重播一次，解音同
+           样改在重播兑现时，不再同步解音（同上，同步解音会再失效一
+           次）。用户显式静音（_fbUserMuted）时不重播不解音；重播再
+           失败才走 onNeedGesture。 */
         if (a === self.audio && !player._fbUserMuted) {
           a.muted = true;
           var p2 = a.play();
-          self._autoUnmuted = true;
-          a.muted = false;
-          player.muted = false;
-          if (p2) p2.catch(function () { if (self.events.onNeedGesture) self.events.onNeedGesture(); });
+          if (p2 && p2.then) {
+            p2.then(autoUnmute, function () { if (self.events.onNeedGesture) self.events.onNeedGesture(); });
+          }
         } else {
           if (self.events.onNeedGesture) self.events.onNeedGesture();
         }
