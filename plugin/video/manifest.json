@@ -1,6 +1,6 @@
 {
   "reader": {
-    "sha256": "bfe50116f76220b644859ce3257e7832473418296b478b26fc7a99ed94039f10",
+    "sha256": "c1e801b84d4616b0b80a9456b3378e85955b94e25610c3a2d464f2e05b0edfcf",
     "url": "https://raw.githubusercontent.com/boossu/scaling-eureka/main/plugin/video/video_reader.html"
   },
   "rules": [
@@ -23,6 +23,6 @@
       "url": "https://raw.githubusercontent.com/boossu/scaling-eureka/main/plugin/video/rules/hongguo.json"
     }
   ],
-  "updated": "2026-12-05",
-  "version": 99
+  "updated": "2026-12-06",
+  "version": 100
 }

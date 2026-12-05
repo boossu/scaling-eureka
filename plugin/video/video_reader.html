@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 99;
+var PLUGIN_VERSION = 100;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -18787,7 +18787,7 @@ function genIsEpisodeItem(o) {
   if (genIsDirectUrl(url)) return true;
   if (url.split("#")[0] === "hiker://empty") return false; /* v42：指向占位空地址的文本行（如详情里的简介行）播不了，不算集。 */
   var ct = o.col_type || "";
-  if (ct === "text_2" || ct === "text_4" || ct === "text_1" || ct === "movie_1_vertical_pic" || ct === "") return true;
+  if (ct === "text_2" || ct === "text_4" || ct === "text_5" || ct === "text_1" || ct === "movie_1_vertical_pic" || ct === "") return true;
   return false;
 }
 /* v36 P3：执行捕获的 rule()/lazyRule() 描述符——函数源码 + 捕获时传的实参。 */
