@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 92;
+var PLUGIN_VERSION = 93;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -16680,6 +16680,28 @@ function loadRuleCats() {
 
 function fetchText(url, opts) {
   opts = opts || {};
+  /* id63：规则取数走控制台代理——桥先行（NativeFetch 桥，无 CORS、经控制台 proxyfetch/壳子 OkHttp），
+     桥不存在/抛错/回空/非 2xx 时回落浏览器直连。方法/请求头/请求体原样透传，一个不改、一个不加
+     （v64 zsFetchText“桥先行、直连兜底”同款）。桥是同步调用，只在主线程用；Worker 里的同步取数
+     仍走 __syncXhr（Worker 到主线程只有异步 postMessage，没有同步桥通道，见案卷）。 */
+  var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
+  if (nf && typeof nf.fetch === "function") {
+    try {
+      var o = { method: opts.method || "GET", headers: opts.headers || {} };
+      if (opts.body !== undefined && opts.body !== null) o.body = opts.body;
+      var text = nf.fetch(url, JSON.stringify(o));
+      if (typeof text === "string" && text.length > 0) {
+        var st = 0;
+        try {
+          if (nf && typeof nf.lastFetchInfo === "function") {
+            var info = nf.lastFetchInfo();
+            if (typeof info === "string") { var code = parseInt(info.split("|")[0], 10); if (!isNaN(code)) st = code; }
+          }
+        } catch (e) { st = 0; }
+        if (!st || (st >= 200 && st < 300)) return Promise.resolve(text);
+      }
+    } catch (e) { /* 桥抛错：回落直连。 */ }
+  }
   return fetch(url, { method: opts.method || "GET", headers: opts.headers || {}, body: opts.body, signal: opts.signal }).then(function (res) {
     if (!res.ok) throw new Error("HTTP " + res.status);
     return res.text();
@@ -19072,6 +19094,12 @@ function genEnsurePreRule(src) {
   if (st.preRulePromise) return st.preRulePromise;
   var code = raw.preRule;
   if (typeof code !== "string" || !code.trim()) return Promise.reject(new Error("该规则没有 preRule"));
+  /* id63：preRule 也要去掉 js: 前缀再进 Worker——否则 js: 会被当成 JS 标签，
+     其后若是 let/const 声明即报“Lexical declaration cannot appear in a
+     single-statement context”（星芽 preRule 以 let 开头，分类直接失败；
+     醉色 preRule 以 var 开头，标签后接 var 合法，才没爆出来）。与 genJsOf 同款。 */
+  var t = code.trim();
+  if (t.slice(0, 3) === "js:") code = t.slice(3);
   st.preRulePromise = genRunPreRule(st, code).then(function () {
     st.preRuleDone = true;
     st.preRulePromise = null;
@@ -20165,7 +20193,7 @@ var HikerSandbox = (function () {
     "    var pgName = u.slice(\"hiker://page/\".length).split(/[?#]/)[0];",
     "    return __syncThenable(JSON.stringify({ rule: __pageOf(pgName) }));",
     "  }",
-    "  if (u in __syncFetch) return __syncThenable(__syncFetch[u]);",
+    "  if ((!opts || !opts.headers || Object.keys(opts.headers).length === 0) && (u in __syncFetch)) return __syncThenable(__syncFetch[u]); /* id64: 带 headers 的请求不用预取正文——预取没带规则的 headers（如登录 token），正文是未鉴权返回（如签名失败），用了就把 token 绕过去了。 */",
     "  var p = __parseSuffix(u);",
     "  var o = opts || {};",
     "  var method = (o.method || p.opts.method || \"GET\").toUpperCase();",
@@ -20536,9 +20564,9 @@ var HikerSandbox = (function () {
     "  return config;",
     "}",
     "function confirm() { return true; }",
-    "function getVar(k, d) { return (k in __vars) ? __vars[k] : (d === undefined ? \"\" : d); }",
-    "function putVar(k, v) { __vars[k] = v; }",
-    "function setVar(k, v) { __vars[k] = v; }",
+    "function getVar(k, d) { var v = (k in __vars) ? __vars[k] : (d === undefined ? \"\" : d); return (v !== null && typeof v === \"object\") ? JSON.stringify(v) : v; } /* id64: Hiker vars 是字符串——对象读出时转 JSON 串，规则 JSON.parse(getVar) 才通。 */",
+    "function putVar(k, v) { __vars[k] = (v !== null && typeof v === \"object\") ? JSON.stringify(v) : v; } /* id64: 对象存成 JSON 串。 */",
+    "function setVar(k, v) { __vars[k] = (v !== null && typeof v === \"object\") ? JSON.stringify(v) : v; } /* id64: 同 putVar。 */",
     "function getItem(k, d) { return (k in __items) ? __items[k] : (d === undefined ? \"\" : d); } /* v36 P3：Hiker 持久存储（主线程按源隔离、存 localStorage）。 */",
     "function setItem(k, v) { __items[k] = String(v); }",
     "function getMyVar(k, d) { return getVar(k, d); } /* v36 P3：与 getVar/putVar 同一个 vars 表。 */",
@@ -20645,12 +20673,90 @@ var HikerSandbox = (function () {
     "  }",
     "  return out;",
     "}",
+    "function base64Decode(s) { /* id65: base64 解码（UTF-8 安全），与 base64Encode 配对，供规则 lazyRule 解密用。 */",
+    "  var str = String(s == null ? '' : s);",
+    "  var table = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';",
+    "  var clean = '';",
+    "  var i, c;",
+    "  for (i = 0; i < str.length; i++) {",
+    "    c = str.charAt(i);",
+    "    if (table.indexOf(c) >= 0 || c === '=') clean += c;",
+    "  }",
+    "  var bytes = [];",
+    "  for (i = 0; i + 3 < clean.length; i += 4) {",
+    "    var c0 = table.indexOf(clean.charAt(i));",
+    "    var c1 = table.indexOf(clean.charAt(i + 1));",
+    "    var c2 = clean.charAt(i + 2) === '=' ? 0 : table.indexOf(clean.charAt(i + 2));",
+    "    var c3 = clean.charAt(i + 3) === '=' ? 0 : table.indexOf(clean.charAt(i + 3));",
+    "    bytes.push(((c0 << 2) | (c1 >> 4)) & 255);",
+    "    if (clean.charAt(i + 2) !== '=') bytes.push((((c1 & 15) << 4) | (c2 >> 2)) & 255);",
+    "    if (clean.charAt(i + 3) !== '=') bytes.push((((c2 & 3) << 6) | c3) & 255);",
+    "  }",
+    "  var out = '';",
+    "  i = 0;",
+    "  while (i < bytes.length) {",
+    "    var b0 = bytes[i];",
+    "    if (b0 < 128) { out += String.fromCharCode(b0); i += 1; }",
+    "    else if ((b0 & 224) === 192 && i + 1 < bytes.length) { out += String.fromCharCode(((b0 & 31) << 6) | (bytes[i + 1] & 63)); i += 2; }",
+    "    else if ((b0 & 240) === 224 && i + 2 < bytes.length) { out += String.fromCharCode(((b0 & 15) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63)); i += 3; }",
+    "    else if ((b0 & 248) === 240 && i + 3 < bytes.length) { var cp = (((b0 & 7) << 18) | ((bytes[i + 1] & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63)) - 65536; out += String.fromCharCode(55296 + (cp >> 10), 56320 + (cp & 1023)); i += 4; }",
+    "    else { i += 1; }",
+    "  }",
+    "  return out;",
+    "}",
     "function toast(m) { /* v72：Worker 无 UI，toast 静默（规则函数页调它不报错即可）。 */ }",
     "function log(m) { /* v72：Worker 日志静默（规则 catch 里调 log 不报错即可）。 */ }",
     "var __reqCache = {}; /* v72：$.require(name) 的页模块缓存，同一页只加载一次。 */",
+    "// id65: 内置 auto 模板（通用 CMS 式列表/详情页，不写站名/模板名）。$.require('hiker://page/auto...') 返回 {autoPage}；autoPage 按页面结构自动识别列表页/详情页，调 setResult 推数组。",
+    "function __autoList(h) { /* id65: 列表页——CMS 式 vodlist 结构，每条取 href/title/data-original/actors/status。 */",
+    "  var d = [];",
+    "  var items = pdfa(h, '.stui-vodlist&&li');",
+    "  var i, href, title, img, desc, status;",
+    "  for (i = 0; i < items.length; i++) {",
+    "    href = pdfh(items[i], '.stui-vodlist__thumb&&href');",
+    "    title = pdfh(items[i], '.stui-vodlist__thumb&&title');",
+    "    img = pdfh(items[i], '.stui-vodlist__thumb&&data-original');",
+    "    if (!img) img = pdfh(items[i], '.stui-vodlist__thumb&&src');",
+    "    desc = pdfh(items[i], '.stui-vodlist__detail p&&Text');",
+    "    status = pdfh(items[i], '.pic-text&&Text');",
+    "    if (status) desc = desc ? (desc + ' ' + status) : status;",
+    "    if (href && title) d.push({url: href, title: title, img: img, desc: desc});",
+    "  }",
+    "  setResult(d);",
+    "  return d;",
+    "}",
+    "function __autoDetail(h) { /* id65: 详情页——取第一条线路的 playlist，每集地址拼上本 run 捕获的最新 lazyRule 标记 [LAZY:n]。 */",
+    "  var d = [];",
+    "  var lazyId = null;",
+    "  var id;",
+    "  for (id in __captured) { if (__captured[id] && __captured[id].kind === 'lazy') lazyId = id; }",
+    "  var pls = pdfa(h, '.stui-content__playlist');",
+    "  if (pls.length === 0) { setResult(d); return d; }",
+    "  var hrefs = pdfa(pls[0], 'a&&href');",
+    "  var names = pdfa(pls[0], 'a&&Text');",
+    "  var cover = pdfh(h, '.stui-content__thumb img&&data-original');",
+    "  if (!cover) cover = pdfh(h, '.stui-content__thumb img&&src');",
+    "  var i, url;",
+    "  for (i = 0; i < hrefs.length; i++) {",
+    "    if (!hrefs[i]) continue;",
+    "    url = hrefs[i];",
+    "    if (lazyId !== null) url = url + '[LAZY:' + lazyId + ']';",
+    "    d.push({title: (names[i] || ('第' + (i + 1) + '集')), url: url, col_type: 'text_4', desc: '', pic_url: cover});",
+    "  }",
+    "  setResult(d);",
+    "  return d;",
+    "}",
+    "function __autoPage(h) { /* id65: autoPage 入口——有 playlist 按详情页、有 vodlist 按列表页，都没有推空数组。 */",
+    "  var s = String(h == null ? '' : h);",
+    "  if (s.indexOf('stui-content__playlist') >= 0) return __autoDetail(s);",
+    "  if (s.indexOf('stui-vodlist') >= 0) return __autoList(s);",
+    "  setResult([]);",
+    "  return [];",
+    "}",
     "function __requirePage(name) { /* v72：Hiker $.require(name)，加载规则 pages 里名为 name 的函数页，返回其 $.exports（如 hanshu 的 {req, replaceString}）。 */",
     "  var key = String(name);",
     "  if (__reqCache[key]) return __reqCache[key];",
+    "  if (key.indexOf('hiker://page/auto') === 0) { var ae = {autoPage: __autoPage}; __reqCache[key] = ae; return ae; } /* id65: 内置 auto 模板——$.require('hiker://page/auto...') 不走 pages，直接给通用 autoPage。?rule= 里的模板名不写死、不校验。 */",
     "  var code = __pageOf(key);",
     "  var $m = {};",
     "  var fn = new Function(\"$\", code);",
