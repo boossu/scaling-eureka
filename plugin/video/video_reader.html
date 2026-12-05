@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 98;
+var PLUGIN_VERSION = 99;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -15745,16 +15745,20 @@ HevcFallbackPlayer.prototype.prepareAudioEarly = function () {
     if (typeof _fbUnlockedAudio !== "undefined" && _fbUnlockedAudio) {
       audio = _fbUnlockedAudio;
       _fbUnlockedAudio = null; /* 元素归播放器所有，此后由播放器复用/销毁 */
+      /* v98(id72)：复用的已解锁元素不重置 muted——它在上一集已出声
+         （muted=false），重置会把它变回静音起播、再走解音路；保持未静音，
+         play() 直接走已解锁路。用户显式静音（_fbUserMuted）时元素本身已
+         是静音，保持即可。 */
     } else {
       audio = new Audio();
       audio.preload = "auto";
+      /* v23：回落音频默认静音起播——静音 play 不受手势策略拦截，WASM 可零点自动播；
+         用户第一次点按播放器（任意处）即恢复声音，此后各集都有声起播。
+         v32：用户显式静音过（_fbUserMuted）时新元素也静音起播（v24 原意：静音
+         选择留到下一集；v30 只看 _fbAudioUnmuted，点按过播放器后再静音、换集
+         就偷偷变有声。未静音时与 v30 一字不差）。 */
+      audio.muted = !player._fbAudioUnmuted || player._fbUserMuted;
     }
-    /* v23：回落音频默认静音起播——静音 play 不受手势策略拦截，WASM 可零点自动播；
-       用户第一次点按播放器（任意处）即恢复声音，此后各集都有声起播。
-       v32：用户显式静音过（_fbUserMuted）时新元素也静音起播（v24 原意：静音
-       选择留到下一集；v30 只看 _fbAudioUnmuted，点按过播放器后再静音、换集
-       就偷偷变有声。未静音时与 v30 一字不差）。 */
-    audio.muted = !player._fbAudioUnmuted || player._fbUserMuted;
     this.audio = audio;
     audio.addEventListener("ended", function () { self.handleEnded(); });
     /* v73：见 clock() 注释——记音频是否在等数据（stall），供 clock() 判断。 */
@@ -16457,6 +16461,14 @@ HevcFallbackPlayer.prototype.destroy = function () {
   if (this.audio && this.audio.src.indexOf("blob:") === 0) {
     try { URL.revokeObjectURL(this.audio.src); } catch (e) {}
   }
+  /* v98(id72)：音频元素不要丢掉——它已由用户手势解锁（v40），解锁跟着元素走。
+     红果每集 stopAllPlayers() 销毁播放器时连同元素一起丢掉，自动续播新建的
+     元素未解锁、起播未静音、无手势 play() 被拒；id70 的静音重播+兑现解音
+     在手机 WebView 上失效且无重试，永久无声（手动选集有手势、v40 新建解
+     锁元素，所以有声）。把元素存进 _fbUnlockedAudio，下集 prepareAudioEarly
+     直接复用它（只换 src 不重建），解锁跨集保留，全程不用新手势也有声。
+     元素上旧监听仍在（旧播放器已销毁，旧监听是空操作；新播放器会再挂一套）。 */
+  if (this.audio) { try { _fbUnlockedAudio = this.audio; } catch (e) {} }
   this.audio = null;
   this.mediaSource = null;
   try { if (this.decoder) this.decoder.flush(); } catch (e) {}
