@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 95;
+var PLUGIN_VERSION = 96;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14227,7 +14227,6 @@ function H264WasmPlayer(canvas, events) {
   this._bridgeBarred = false;
   this._seekReload = false;
   this._readyBasePts = 0;
-  this._ptsBase = null; /* id39：集内恒定 PTS 基数（首播首帧绝对 PTS，t27 为 1.433）——E9 读秒换算与 seek 坐标换算只认它；_audioBasePts 每 load 重算（重载后变成目标分片首帧），不能当换算基数。 */
   this._playlist = null;
   this._m3u8Url = null;
   this._audioBaseDirty = false;
@@ -14255,65 +14254,7 @@ Object.defineProperty(H264WasmPlayer.prototype, "currentState", { get: function 
 /* 直连取字节；失败回落壳子 NativeFetch 桥（Latin-1 无损往返，v69 同款校验）。
    注意：桥是同步调用（nf.fetch 直接返回整段字节），会阻塞 JS 主线程直到 OkHttp 取完；
    fetchBytes 在起播后不许调它（见 v75），否则播中取流冻住整个界面。 */
-/* v87: Async bridge (shell v510 fetchAsync) -- multi-threaded fetch goes through it,
-   main thread never blocks.
-   Contract (case id 37 ledger event 416, exact version): window.NativeFetch.fetchAsync(url,
-   optionsJson, callbackId) returns void immediately; fetch runs on a background thread;
-   on completion it calls window.__hikerFetchAsyncResult(callbackId, payloadJson),
-   payload: {"ok":true,"status":<int>,"body":"<same text as sync fetch>"}
-   or {"ok":false,"status":<int>,"error":"..."}. Callback fires once; it may never fire if
-   the page is gone / bridge cancelled / any step fails, so JS keeps a 15s timeout
-   (same calibre as v78 direct-fetch timeout) and ignores late callbacks by callbackId.
-   fetchAsync exists only on shell v510 -- always check typeof first; old shells
-   keep the original sync bridge path. */
-var _hikerAsyncPending = {}; /* callbackId -> {resolve, reject, timer} */
-var _hikerAsyncSeq = 0;
-if (typeof window !== "undefined" && !window.__hikerFetchAsyncResult) {
-  window.__hikerFetchAsyncResult = function (callbackId, payload) {
-    var p = _hikerAsyncPending[callbackId];
-    if (!p) return; /* already deleted after timeout: late callback ignored */
-    delete _hikerAsyncPending[callbackId];
-    clearTimeout(p.timer);
-    var obj = payload;
-    if (typeof obj === "string") {
-      try { obj = JSON.parse(obj); } catch (e) { p.reject(new Error("bridge reply is not JSON")); return; }
-    }
-    if (obj && obj.ok && (!obj.status || obj.status === 200 || obj.status === 206)) p.resolve(obj.body);
-    else p.reject(new Error((obj && obj.error) || ("bridge HTTP " + ((obj && obj.status) || 0))));
-  };
-}
-function hikerHasFetchAsync() {
-  var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
-  return !!(nf && typeof nf.fetchAsync === "function");
-}
-function hikerFetchAsyncText(url, optionsJson) {
-  return new Promise(function (resolve, reject) {
-    var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
-    if (!nf || typeof nf.fetchAsync !== "function") { reject(new Error("no async bridge")); return; }
-    var callbackId = "fa" + (++_hikerAsyncSeq) + "_" + Date.now();
-    /* id41：桥超时 15s → 45s。壳子 OkHttp 单次 callTimeout 20s × 2 次尝试 ≈ 40s，
-       JS 的 15s 比壳子自己的预算还短：一次 25 秒的桥取流壳子本可取回，JS 却在
-       15 秒处拒掉、重试又拒掉，与直连的 S9b 同款死循环（慢但活着的取流永不到达）。
-       45s 盖住壳子预算 + 余量；黑洞（桥永不回）时仍会超时重试，主线程不冻
-       （异步回调），只是重试间隔变长——V7 复核须按 45s 窗口重测重试次数。 */
-    var timer = setTimeout(function () {
-      if (_hikerAsyncPending[callbackId]) { delete _hikerAsyncPending[callbackId]; reject(new Error("fetch timeout (45s no response)")); }
-    }, 45000);
-    _hikerAsyncPending[callbackId] = { resolve: resolve, reject: reject, timer: timer };
-    try { nf.fetchAsync(url, optionsJson, callbackId); }
-    catch (e) { delete _hikerAsyncPending[callbackId]; clearTimeout(timer); reject(e); }
-  });
-}
 H264WasmPlayer.prototype.fetchBytesBridge = function (url) {
-  /* v87: async bridge first (background-thread fetch, main thread unblocked,
-     several calls can run concurrently); old shell without fetchAsync keeps the
-     original sync bridge path (v69 Latin-1 round trip). */
-  if (hikerHasFetchAsync()) {
-    return hikerFetchAsyncText(url, JSON.stringify({ encoding: "ISO-8859-1" })).then(function (text) {
-      if (typeof text !== "string" || !text.length || text.indexOf("\ufffd") >= 0) throw new Error("bridge returned empty or non-Latin-1");
-      return h264Latin1ToBytes(text);
-    });
-  }
   return new Promise(function (resolve, reject) {
     setTimeout(function () {
       var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
@@ -14341,48 +14282,23 @@ H264WasmPlayer.prototype.fetchBytes = function (url, segIdx, signal) {
      超时覆盖响应头 + 体全程（只在体收完或出错时清定时器，防“回了头、体挂起”仍卡死）；
      超时 abort 与 load 切集 abort 同为 AbortError，v76 的“abort 不回落桥”照旧，
      seq 检查区分新旧 load（旧 load 的超时/切集 abort 在 fetchWithRetry 里静默丢弃）。 */
-  /* id41：空闲超时——v78 的 15 秒是总时长超时：一次取流超过 15 秒就掐掉，
-     不管数据是不是在流动。慢网上一个分片要 20 秒才取完，每次尝试都在 15 秒
-     处被掐、重试又被掐，分片永不到达、贴片指针卡在缺口、播放永久冻住
-     （S9b 复现：20 秒分片 60 秒窗口内 0 次成功）。改成空闲超时：每收到一块
-     数据就重算 15 秒，只有 15 秒内一块数据都没到才 abort；回了头、体挂起
-     （v78 原意）仍会被掐，慢但流动的取流能取完。 */
-  var fetchSignal = signal, timeoutId = null, timeoutCtrl = null, timeoutReason = undefined;
-  function resetIdleTimer() {
-    if (!timeoutCtrl) return;
-    if (timeoutId) clearTimeout(timeoutId);
-    timeoutId = setTimeout(function () { timeoutCtrl.abort(timeoutReason); }, 15000);
-  }
+  var fetchSignal = signal, timeoutId = null;
   if (typeof AbortController !== "undefined") {
-    timeoutCtrl = new AbortController();
+    var timeoutCtrl = new AbortController();
     if (signal) {
       if (signal.aborted) timeoutCtrl.abort();
       else signal.addEventListener("abort", function () { timeoutCtrl.abort(); }, { once: true });
     }
     /* 超时 abort 带可读原因（DOMException，name 仍为 AbortError）：致命时界面显示
-       “取流超时（15s 无数据）”而不是浏览器默认的 “signal is aborted without reason”。 */
-    timeoutReason = (typeof DOMException !== "undefined")
-      ? new DOMException("取流超时（15s 无数据）", "AbortError") : undefined;
+       “取流超时（15s 无响应）”而不是浏览器默认的 “signal is aborted without reason”。 */
+    var timeoutReason = (typeof DOMException !== "undefined")
+      ? new DOMException("取流超时（15s 无响应）", "AbortError") : undefined;
     timeoutId = setTimeout(function () { timeoutCtrl.abort(timeoutReason); }, 15000);
     fetchSignal = timeoutCtrl.signal;
   }
   return (fetchSignal ? fetch(url, { signal: fetchSignal }) : fetch(url)).then(function (res) {
     if (!res.ok) throw new Error("HTTP " + res.status);
-    if (!res.body || typeof res.body.getReader !== "function") return res.arrayBuffer();
-    var reader = res.body.getReader();
-    var chunks = [], loaded = 0;
-    function pump() {
-      return reader.read().then(function (r) {
-        if (r.done) {
-          var out = new Uint8Array(loaded), p = 0;
-          for (var i = 0; i < chunks.length; i++) { out.set(chunks[i], p); p += chunks[i].length; }
-          return out.buffer;
-        }
-        if (r.value) { chunks.push(r.value); loaded += r.value.byteLength; resetIdleTimer(); }
-        return pump();
-      });
-    }
-    return pump();
+    return res.arrayBuffer();
   }).then(function (ab) { if (timeoutId) clearTimeout(timeoutId); return new Uint8Array(ab); })
   .catch(function (e) {
     if (timeoutId) clearTimeout(timeoutId);
@@ -14396,13 +14312,6 @@ H264WasmPlayer.prototype.fetchBytes = function (url, segIdx, signal) {
        卡住贴片指针的那一个分片（segIdx === _appendIdx），预取的分片不许用桥。
        不在关键路径上的直连失败只重试直连（异步、不冻界面），播到缺口如实显示“正在加载…”。
        segIdx 不传时（非分片调用）沿用旧行为。 */
-    /* v87: the async bridge takes no main-thread time, so the v75 "critical path only"
-       restriction applies to the SYNC bridge only -- with fetchAsync any segment
-       (before/after start, pointer or prefetch, seek reload) may use the async bridge,
-       fetching concurrently on several workers; old shells without fetchAsync still
-       obey the v75 two gates (no bridge after start, no bridge for non-pointer segments)
-       and _bridgeBarred (no sync bridge during seek reload). */
-    if (hikerHasFetchAsync()) return self.fetchBytesBridge(url).catch(function () { throw e; });
     if (self._started || self._bridgeBarred) throw e;
     if (typeof segIdx === "number" && segIdx !== self._appendIdx) throw e;
     return self.fetchBytesBridge(url).catch(function () { throw e; });
@@ -14445,9 +14354,6 @@ H264WasmPlayer.prototype.resetEpisode = function () {
   this.segmentsTotal = 0; this.segmentsLoaded = 0; this.bytesLoaded = 0;
   this._segResults = []; this._appendIdx = 0; this._appendedSegs = 0;
   this._audioPending = []; this._audioBaseSamples = 0; this._audioMediaSeq = 1;
-  this._audioBasePts = null; /* v87: audio timeline origin (absolute PTS, see _audioBaseDirty) */
-  this._audioBaseSeekDone = false; /* v87b：音频基数指位未做（见 displayTick） */
-  this._startedSegs = 0; /* v87b 诊断：门开瞬间已贴分片数 */
   this._audioInitDone = false; this._audioInfo = null; this._audioFrameCount = 0;
   this._allAppended = false; this._streamDone = false; this._started = false;
   this._fetchError = null; this._maxPts = 0;
@@ -14491,7 +14397,6 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
   this._m3u8Url = m3u8Url;
   this.setState("loading");
   this.resetEpisode();
-  if (!seekReload) this._ptsBase = null; /* id39：新集重定基数；跳段重载沿用本集基数（resetEpisode 不清它）。 */
   this.prepareAudioEarly();
   /* v80：跳段重载时先停住音频（案卷 id 32）——prepareAudioEarly 末尾 kickAudio
      会在新 MediaSource 就绪前把旧数据续播起来（旧队列还在往旧 SourceBuffer
@@ -14515,15 +14420,7 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
   this._bridgeBarred = seekReload;
   this._readyBasePts = startTime;
   this._reloadPlay = !!opts.resumePlaying;
-  /* v87: re-base the audio base from the first audio frame's absolute PTS on a fresh
-     start too (case id 38 root cause) -- it used to re-base only after a seek reload
-     (startSeg > 0), so on a fresh start tfdt counted from 0, the audio timeline was
-     0-based while video PTS is absolute TS time (t27 first frame 1.433s): the first
-     frame had to wait for the 0-based clock to climb to 1.433, and _releaseAudioSeek /
-     buffering-resume pointed audio by absolute frame pts onto a 0-based audio timeline,
-     i.e. at the wrong content. Re-based on fresh start, audio and video share one
-     absolute timeline, same as the seek path. */
-  this._audioBaseDirty = true;
+  this._audioBaseDirty = startSeg > 0;
   if (startTime) this.clockBase = startTime;
   var diagPhase = "fetch";
   try {
@@ -14569,7 +14466,6 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
     this._appendedSegs = 0;
     this._audioPending = [];
     this._audioBaseSamples = 0;
-    this._audioBasePts = null; /* v87: cleared together with _audioBaseSamples, re-based by the first audio frame */
     this._audioMediaSeq = 1;
     this._audioInitDone = false;
     this._audioInfo = null;
@@ -14687,31 +14583,11 @@ H264WasmPlayer.prototype.tryAppendStreaming = function () {
     this._appendSegmentStreaming(this._appendIdx, dm);
     this._appendIdx += 1;
     this._appendedSegs += 1;
-    /* v87b：每贴一片即判起播门（不在整批贴完后才判）——并发取流下多片常同时就绪，
-       批后判会把已到的第 2 片也算进“起播前已取”，门限虚高；门一开即起播，不多等。 */
-    if (!this._started) {
-      /* 起播条件：已贴 >=1 分片、画面够 1 秒（v87：用户令 1-2 秒即播，阈值不许高于 2 秒；
-         自首帧起算——旧式“_maxPts - _readyBasePts”自 0 起算，TS 基数（t27 首帧 1.433s）
-         被算进“已取秒数”，门限虚高；不等整集。跳段重载沿用旧式（自跳段点起够 2 秒）。 */
-      var firstPts = this.ptsSorted.length ? this.ptsSorted[0] : this._readyBasePts;
-      var enough = this._seekReload ? ((this._maxPts - this._readyBasePts) >= 2)
-                                     : ((this._maxPts - firstPts) >= 1);
-      if (this._appendedSegs > 0 && (enough || this._appendIdx >= total)) {
-        this._started = true;
-        this._startedSegs = this._appendedSegs; /* v87b 诊断：门开瞬间已贴分片数（并发下首帧采样常已多贴一片） */
-        /* v87：时钟对到首帧绝对 PTS（案卷 id 38 根因）——视频 PTS 是 TS 绝对时间
-           （t27 首帧 1.433s），时钟却从 0 起，首帧须等时钟爬到 1.433 才出，期间
-           解码队列积压 71 帧、取流多跑 4-5 分片（复现 R1-R3）。起播即把时钟基点对到首帧，
-           首帧随解码立即出；音频基数同为绝对 PTS（_audioBaseDirty 首集亦重算），
-           clock() 切到音频时不回跳。只对首播；跳段重载时钟已在 startTime，不动。 */
-        if (!this._seekReload && this.ptsSorted.length) {
-          this.clockBase = this.ptsSorted[0];
-          this._ptsBase = this.ptsSorted[0]; /* id39：集内恒定基数与时钟同点定死，重载不重算。 */
-          this.clockStart = performance.now();
-        }
-        if (this._readyResolve) { var r = this._readyResolve; this._readyResolve = null; this._readyReject = null; r(); }
-      }
-    }
+  }
+  /* 起播条件：已贴 >=1 分片、画面够 2 秒（或已是最后一片）；不等整集。 */
+  if (!this._started && this._appendedSegs > 0 && ((this._maxPts - this._readyBasePts) >= 2 || this._appendIdx >= total)) {
+    this._started = true;
+    if (this._readyResolve) { var r = this._readyResolve; this._readyResolve = null; this._readyReject = null; r(); }
   }
   /* 全部贴完：收尾（音频尾段 + endOfStream、诊断如实记 ok）。 */
   if (this._appendIdx >= total && !this._allAppended) {
@@ -14771,7 +14647,6 @@ H264WasmPlayer.prototype._appendSegmentStreaming = function (idx, dm) {
      音频元素在目标处永远等不到数据。只在跳段后第一次贴片时做一次，之后仍累计。 */
   if (this._audioBaseDirty && this._audioPending.length && this._audioPending[0].ptsSec != null && this._audioInfo) {
     this._audioBaseSamples = Math.round(this._audioPending[0].ptsSec * this._audioInfo.sampleRate);
-    this._audioBasePts = this._audioPending[0].ptsSec; /* v87: record the audio timeline origin for clock alignment / progress conversion */
     this._audioBaseDirty = false;
   }
   if (this._audioInitDone) {
@@ -14852,16 +14727,10 @@ H264WasmPlayer.prototype.flushDrain = function () {
 };
 
 H264WasmPlayer.prototype.startLoops = function () {
+  if (this.decodeRunning) return;
+  this.decodeRunning = true;
   var self = this;
-  if (!this.decodeRunning) {
-    this.decodeRunning = true;
-    (async function () { await self.decodeLoop(); })();
-  }
-  /* id40：解码循环与显示循环分开管——后台停住 displayTick 的 rAF 后 decodeRunning
-     仍为真，旧写法直接返回、永不重注册 displayTick，画面永久定住、点播放与拖动
-     都救不回来（B1r 复现：lastShown 钉死 10s+、fq=90、拖动后 _pendingAudioSeek 挂住；
-     B2 证实 id33 单独也救不回：resumeAfterVisible 调 play() 同样撞上这个早退）。
-     显示 rAF 每次都重保一帧；循环活着时 cancel+重注册只换一帧待跑，不会双跑。 */
+  (async function () { await self.decodeLoop(); })();
   cancelAnimationFrame(this.raf);
   this.raf = requestAnimationFrame(function () { self.displayTick(); });
 };
@@ -14893,22 +14762,6 @@ H264WasmPlayer.prototype.displayTick = function () {
   this.raf = requestAnimationFrame(function () { self.displayTick(); });
   if (this.state !== "playing" && this.state !== "paused" && this.state !== "ready") return;
   var t = this.clock();
-  /* v87b：音频显式指到时间轴起点——首集音频 tfdt 是绝对 PTS（_audioBasePts，t27 为 1.433），
-     元素 currentTime 却从 0 起；Chrome 不总在数据到后自动跳到缓冲起点（t27 实测：
-     缓冲已起于 1.433，元素仍等在 0 处无声，首帧后 3 秒 audioCt 仍为 0）。数据一到缓冲
-     即把 currentTime 指到基数，只做一次；缓冲未含基数则下 tick 再试。只对首播；
-     跳段重载由 _repointAudioReload 指位，不动。 */
-  if (!this._seekReload && !this._audioBaseSeekDone && this._audioBasePts != null && this.audio && !this.audioFailed &&
-      this.audio.buffered && this.audio.buffered.length) {
-    var _ab = this._audioBasePts, _found = false, _bi = 0;
-    for (_bi = 0; _bi < this.audio.buffered.length; _bi++) {
-      if (_ab >= this.audio.buffered.start(_bi) - 0.05 && _ab <= this.audio.buffered.end(_bi) + 0.05) { _found = true; break; }
-    }
-    if (_found) {
-      if (this.audio.currentTime < _ab - 0.05) { try { this.audio.currentTime = _ab; } catch (e) {} }
-      this._audioBaseSeekDone = true;
-    }
-  }
   var frame = null, framePts = -1, clearedTarget = false;
   for (;;) {
     var head = this.frameQueue[0];
@@ -14983,18 +14836,9 @@ H264WasmPlayer.prototype.displayTick = function () {
     this._buffering = false;
     if (this.events.onBuffering) this.events.onBuffering(false);
   }
-  /* v87: onTime / end-of-episode in content time -- the clock now sits on absolute PTS
-     (t includes the base), while progress / duration are content seconds; without
-     conversion the progress bar would start at 0.5% and the no-audio end check would
-     fire ~1.4s early. Base is _ptsBase (episode-constant; _audioBasePts re-bases on
-     every load -- after a seek reload it becomes the target segment's first audio
-     frame, so subtracting it would restart the counter from ~0: case id 39). */
-  var _base = (this._ptsBase != null) ? this._ptsBase : this._audioBasePts;
-  var contentT = (_base != null) ? Math.max(0, t - _base) : t;
-  var endT = (_base != null) ? (this.durationSec + _base) : this.durationSec;
-  if (this.events.onTime) this.events.onTime(contentT, this.durationSec);
+  if (this.events.onTime) this.events.onTime(t, this.durationSec);
   if (this.audioFailed && this.feedIndex >= this.aus.length && this.frameQueue.length === 0 &&
-      this.durationSec > 0 && t >= endT - 0.05) this.handleEnded();
+      this.durationSec > 0 && t >= this.durationSec - 0.05) this.handleEnded();
 };
 
 H264WasmPlayer.prototype.play = async function () {
@@ -15015,25 +14859,12 @@ H264WasmPlayer.prototype.pause = function () {
 H264WasmPlayer.prototype.seek = function (seconds) {
   if (this.destroyed || !this._playlist) return;
   var target = Math.max(0, Math.min(seconds, this.durationSec || 0));
-  /* id39：seek 入口把内容时间换算成绝对 PTS——v87 起时钟/帧 pts/音频时间轴全是绝对 PTS，
-     内容目标直接喂给绝对坐标会偏早一个基数（t27 为 1.433s，S2/S4 实测显示与画面双双 -1.3~-1.6s）。
-     基数取集内恒定的 _ptsBase，未定则回落 _audioBasePts（无音频时为 null → 0）。
-     跳段重载的 h264SegForTime 仍用内容 target（清单是内容时间）。 */
-  var _seekBase = (this._ptsBase != null) ? this._ptsBase : (this._audioBasePts != null ? this._audioBasePts : 0);
-  var targetAbs = target + _seekBase;
   /* v76：快进到已取数据内——原地重定位（旧逻辑，S2 对照 0ms 错误内容）。
      快进到前沿之外——绝不能原地定位（旧逻辑的 bug：时钟钉在目标、画面播前沿旧内容、
      音频等不到数据，中间分片取不到就永久卡住）。改走跳段重载：取流从目标分片起重取，
      目标分片一到即从目标处播。已取区间是 [_readyBasePts, _maxPts]（跳段重载后下界
      不是 0——重载到 16s 后只有 16-24s 的帧，再往回点 6s 也必须重载，不能原地定位）。 */
-  if (this.aus.length && targetAbs >= this._readyBasePts - 0.05 && targetAbs <= this._maxPts + 0.05) {
-    /* id39返工：起解点恢复成内容 target（v87 的值）——v88 把 targetAbs 喂给 findSeekSync，
-       解码从目标同步帧起，首个目标帧 0.2–0.4 秒即显示，释放钩子随即触发时音频缓冲只到
-       5–7 秒，_releaseAudioSeek 钳制到缓冲末端（刑部实测 ct=4.82/5.68/6.67），音频从目标
-       前 4–5 秒（B 最多 14 秒）续播、画面冻在目标帧，5 秒内多未追上。v87 因内容目标被
-       当成绝对坐标，起解点落在目标前约 2 秒，解码窗口让音频缓冲先填满到目标，释放点正
-       落在目标（ct=10.03–10.14）。只退起解点：范围检查/_seekTargetPts/_pendingAudioSeek/
-       clockBase 仍用 targetAbs（显示修法不动）；重载分支仍传内容 target，不动。 */
+  if (this.aus.length && target >= this._readyBasePts - 0.05 && target <= this._maxPts + 0.05) {
     var r = findSeekSync(this.ptsSorted, this.displayOrder, this.isSync, this.displayIndexOf, target);
     if (this.decoderPtr && this.h264Api) { try { this.h264Api.flush(this.decoderPtr); } catch (e) {} }
     this.frameQueue = [];
@@ -15043,14 +14874,14 @@ H264WasmPlayer.prototype.seek = function (seconds) {
     this.fedDisplayPts = this.displayCounter > 0 ? (this.ptsSorted[this.displayCounter - 1] || 0) : 0;
     /* v79：原地快进记目标点（案卷 id 31）——displayCounter 指回同步帧，
        displayTick 丢掉目标点之前的旧帧，不播同步点起的追赶画面。 */
-    this._seekTargetPts = targetAbs;
+    this._seekTargetPts = target;
     /* v80：原地快进音频不立即跳目标（案卷 id 32）——音频分段经 MSE 逐个贴、
        贴片落后于视频取流/解封装，seek 瞬间音频缓冲末端常在目标之前；此时
        audio.currentTime=target 会被 MSE 钳制到缓冲末端，音频从旧位置续播，
        而视频时钟跟音频走、画面又被 _seekTargetPts 卡在目标帧之前，音画
        错位且无人再对齐。改成：音频暂停等目标帧，首个目标帧显示时再由
        displayTick 的释放钩子把音频对到该帧 pts 续播。 */
-    this._pendingAudioSeek = targetAbs;
+    this._pendingAudioSeek = target;
     this._pendingAudioSeekAt = performance.now();
     if (this.audio && !this.audioFailed) {
       try { this.audio.pause(); } catch (e) {}
@@ -15061,7 +14892,7 @@ H264WasmPlayer.prototype.seek = function (seconds) {
         if (_s80 === _p80.loadSeq && !_p80.destroyed && _p80.audio && !_p80.audio.error) _p80.audioFailed = false;
       }, 0);
     }
-    this.clockBase = targetAbs;
+    this.clockBase = target;
     this.clockStart = performance.now();
     /* v73：seek 即重定位，缓冲冻住的状态随之清掉（下个 tick 按新位置重判是否还卡）。 */
     if (this._buffering) {
@@ -15078,10 +14909,6 @@ H264WasmPlayer.prototype.seek = function (seconds) {
       }
       this.displayTick();
     }
-    /* id40：播着拖动（state=playing）不走上面分支；displayTick 死在后台时，只靠
-       seek 里的 displayTick() 救不回来——startLoops 重保显示 rAF，目标帧才能显示、
-       音频释放钩子（_releaseAudioSeek）才能跑，拖动才可用。循环活着时只是重保一帧。 */
-    this.startLoops();
     return;
   }
   var seg = h264SegForTime(this._playlist.segments, target);
@@ -16680,46 +16507,6 @@ function loadRuleCats() {
 
 function fetchText(url, opts) {
   opts = opts || {};
-  /* id63：规则取数走控制台代理——桥先行（NativeFetch 桥，无 CORS、经控制台 proxyfetch/壳子 OkHttp），
-     桥不存在/抛错/回空/非 2xx 时回落浏览器直连。方法/请求头/请求体原样透传，一个不改、一个不加
-     （v64 zsFetchText“桥先行、直连兜底”同款）。Worker 里的同步取数仍走 __syncXhr
-     （Worker 到主线程只有异步 postMessage，没有同步桥通道，见案卷）。
-     id67：同步桥绝不许冻住界面——nf.fetch 是同步 Java 调用（OkHttp 全程占主线程，20 秒 × 2 次），
-     上游一慢，主线程冻住几十秒、点按无响应（v94 壳子卡死根因；v93 同款，探针证实 v93/v94
-     在慢桥下行为逐字一致，v93 没卡只是当时上游快）。有异步桥（壳子 v510+ fetchAsync，v87
-     同款契约）走异步桥，后台线程取数、主线程不冻；异步桥失败/回空/非 2xx 再回落直连。
-     无异步桥（旧壳子/控制台/测试台）保留同步桥先行，代理路不断。 */
-  if (hikerHasFetchAsync()) {
-    var o = { method: opts.method || "GET", headers: opts.headers || {} };
-    if (opts.body !== undefined && opts.body !== null) o.body = opts.body;
-    return hikerFetchAsyncText(url, JSON.stringify(o)).then(function (text) {
-      if (typeof text !== "string" || !text.length) throw new Error("bridge returned empty");
-      return text;
-    }).catch(function () {
-      return fetch(url, { method: opts.method || "GET", headers: opts.headers || {}, body: opts.body, signal: opts.signal }).then(function (res) {
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        return res.text();
-      });
-    });
-  }
-  var nf = (typeof window !== "undefined") ? window.NativeFetch : null;
-  if (nf && typeof nf.fetch === "function") {
-    try {
-      var o = { method: opts.method || "GET", headers: opts.headers || {} };
-      if (opts.body !== undefined && opts.body !== null) o.body = opts.body;
-      var text = nf.fetch(url, JSON.stringify(o));
-      if (typeof text === "string" && text.length > 0) {
-        var st = 0;
-        try {
-          if (nf && typeof nf.lastFetchInfo === "function") {
-            var info = nf.lastFetchInfo();
-            if (typeof info === "string") { var code = parseInt(info.split("|")[0], 10); if (!isNaN(code)) st = code; }
-          }
-        } catch (e) { st = 0; }
-        if (!st || (st >= 200 && st < 300)) return Promise.resolve(text);
-      }
-    } catch (e) { /* 桥抛错：回落直连。 */ }
-  }
   return fetch(url, { method: opts.method || "GET", headers: opts.headers || {}, body: opts.body, signal: opts.signal }).then(function (res) {
     if (!res.ok) throw new Error("HTTP " + res.status);
     return res.text();
@@ -17157,10 +16944,7 @@ function getBackend() {
     return {
       play: function () { return p.play(); }, pause: function () { p.pause(); },
       seek: function (t) { p.seek(t); },
-      /* id39：回放位置一律用内容时间——H264 的 currentTime 是绝对 PTS 时钟（v87），须减集内恒定基数 _ptsBase，
-         否则 progressTimer 每 250ms 把绝对时间写进 player.time，与 displayTick 的内容时间打架（读秒在正确值与 +基数之间闪）；
-         回落 mp4 没有该字段，原样返回（本就是内容时间）。 */
-      getTime: function () { return (p._ptsBase != null) ? Math.max(0, p.currentTime - p._ptsBase) : p.currentTime; },
+      getTime: function () { return p.currentTime; },
       getDuration: function () { return p.duration; },
       isPaused: function () { return p.paused; },
       setVolume: function (v) { p.setVolume(v); },
@@ -17270,8 +17054,6 @@ function armHideTimer() {
 function setPlaying(p) {
   var changed = (player.playing !== p);
   player.playing = p;
-  /* id33：播/停是屏幕常亮的唯一 choke 点——播即持锁、停即放锁。 */
-  if (p) { player._lastPlayingAt = Date.now(); requestWakeLock(); } else { releaseWakeLock(); }
   var E = playerEls();
   E.playBtn.innerHTML = p
     ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>'
@@ -17511,88 +17293,6 @@ function stopAllPlayers() {
   if (player.h264) { try { player.h264.destroy(); } catch (e) {} player.h264 = null; }
   var _nv = $("nativeVideo");
   if (_nv && !_nv.paused) { try { _nv.pause(); } catch (e) {} }
-  /* id33：切源/停播即放锁、清掉“隐藏前在播”标记。 */
-  releaseWakeLock();
-  player._wasPlayingBeforeHide = false;
-}
-
-/* id33（案卷 id 33）：后台/锁屏回来只剩画面没声音 + 看着看着锁屏。
-   两件事都缺在页内：①逐帧循环从不重踢被系统暂停的音频元素（kickAudio 只在
-   play/seek/缓冲翻转/挂载时调，稳态播放里一次都不调——探针实测外部暂停后 8s
-   内 kickAudio 0 次、音频 currentTime 钉死、画面靠 performance 时钟继续走）；
-   ②播放时没人持有屏幕常亮（壳子只加 FLAG_FULLSCREEN、插件从不请求 Wake Lock）。
-   修法：visibilitychange 回可见时按“隐藏前在播”恢复（WASM 路先把音频指回当前
-   画面时钟再起播，否则声画差出隐藏时长；原生路直接 play）；播即持 Screen Wake
-   Lock、停即放锁，锁随页面隐藏自动释放、回可见重拿。 */
-var _id33WakeLock = null;
-var _id33VisRegistered = false;
-function requestWakeLock() {
-  try {
-    if (document.hidden) return; /* 隐藏时不拿锁：250ms 进度定时器每 tick 都会调 setPlaying(true)，不守这一条锁一放就被 tick 立即重新拿回来。 */
-    if (!("wakeLock" in navigator) || !navigator.wakeLock || !navigator.wakeLock.request) return;
-    if (_id33WakeLock && !_id33WakeLock.released) return;
-    navigator.wakeLock.request("screen").then(function (lock) {
-      _id33WakeLock = lock;
-      player._wakeLockHeld = true;
-      lock.addEventListener("release", function () { if (_id33WakeLock === lock) { _id33WakeLock = null; player._wakeLockHeld = false; } });
-    }).catch(function () { _id33WakeLock = null; player._wakeLockHeld = false; });
-  } catch (e) {}
-}
-function releaseWakeLock() {
-  try {
-    if (_id33WakeLock) { var l = _id33WakeLock; _id33WakeLock = null; player._wakeLockHeld = false; var r = l.release(); if (r && r.catch) r.catch(function () {}); }
-  } catch (e) {}
-}
-function resumeAfterVisible() {
-  if (!player._wasPlayingBeforeHide) return;
-  player._wasPlayingBeforeHide = false;
-  var b = getBackend();
-  if (!b) { requestWakeLock(); return; }
-  /* 注意：后端 state 停留在 playing（displayTick 不知道音频元素被系统停了），
-     不能拿 b.isPaused()（state 级）当恢复门——要看媒体元素本身停没停。 */
-  var mediaPaused = b.isPaused();
-  try {
-    if (player.mode === "fallback") {
-      var p0 = player.h264 || player.fallback;
-      if (p0 && p0.audio) mediaPaused = mediaPaused || p0.audio.paused;
-    } else {
-      var v0 = $("nativeVideo");
-      if (v0) mediaPaused = mediaPaused || v0.paused;
-    }
-  } catch (e) {}
-  if (!mediaPaused) { requestWakeLock(); return; }
-  /* WASM 路：音频停在隐藏前的旧位置，直接 play 会声画差出隐藏时长——先把音频指回
-     当前画面位置再起播。画面位置以实际显示帧（_lastShownPts）为准，不用 performance
-     时钟（id40：后台停住 displayTick 时 performance 时钟已跳过隐藏时长、画面却钉在
-     暂停处，按时钟指位会把音频指到画面前数秒外、声画差出隐藏时长；按显示帧指位则
-     从暂停处恢复，与验收一致。显示帧未出时回落时钟。） */
-  try {
-    var p = player.mode === "fallback" ? (player.h264 || player.fallback) : null;
-    if (p && p.audio && !p.audioFailed && p.audio.readyState >= 1) {
-      var t = (p._lastShownPts != null && isFinite(p._lastShownPts)) ? p._lastShownPts : p.clock();
-      if (isFinite(t) && t >= 0) { try { p.audio.currentTime = t; } catch (e) {} }
-    }
-  } catch (e) {}
-  try { var pr = b.play(); if (pr && pr.catch) pr.catch(function () {}); } catch (e) {}
-  requestWakeLock();
-}
-function registerVisibilityHandlers() {
-  if (_id33VisRegistered) return;
-  _id33VisRegistered = true;
-  document.addEventListener("visibilitychange", function () {
-    if (document.hidden) {
-      /* 隐藏前在播才记：系统随后才停媒体（原生 pause 事件先到会把 playing 置 false），
-         故放宽到 5s 内播过也算在播——用户显式暂停超过 5s 再切后台不自动恢复。 */
-      player._wasPlayingBeforeHide = !!player.playing ||
-        (player._lastPlayingAt ? (Date.now() - player._lastPlayingAt < 5000) : false);
-      releaseWakeLock();
-    } else {
-      resumeAfterVisible();
-    }
-  });
-  window.addEventListener("pageshow", function () {
-    if (!document.hidden) resumeAfterVisible();
-  });
 }
 
 function startFallback(srcs, token) {
@@ -17745,7 +17445,6 @@ function playEpisode(index, opts) {
   if (!detail || !detail.episodes[index]) return;
   /* v40 (QQ模式)：点集/下一集手势里先解锁回落音频元素（见 unlockFallbackAudioInGesture）。 */
   unlockFallbackAudioInGesture();
-  registerVisibilityHandlers(); /* id33：只注册一次，管后台回来恢复 + 屏幕常亮 */
   var token = ++player.loadToken;
   /* v9：初始方向按内容定（同剧换集用上一个视频的真实宽高；新剧星芽竖屏、CMS 横屏），
      不再写死竖屏。全屏请求仍在点按手势里立即发出，不等元数据。 */
@@ -17820,13 +17519,8 @@ function playEpisode(index, opts) {
       /* v70：通用诊断第 ⑦ 步实时进度（取流中 X / Y MB（Z%））；首个进度到时第 ④ 步记 ok。 */
       if (typeof genDiagProgress === "function") genDiagProgress(loaded, total);
       /* v73：首帧已出且不在缓冲时不写加载条——边播边取的后续分片不许再盖出“正在加载 X MB”；
-         缓冲中（播到缺口等分片）仍如实显示。
-         id41：MB 进度条只在起播前写——用户定：正常播放时“正在加载 X MB”不许出现，
-         只在快进/拖动等目标时显示。缓冲态的提示由 onBuffering 的“正在加载…”负责
-         （已起播时它仍如实显示、恢复即清掉）；进度事件在缓冲中只记诊断（上行
-         genDiagProgress），不再把 MB 文本盖到浮层上、也不再每到一片就重置
-         renderCenter 的 20 秒清浮层定时器。 */
-      if (!player._hgStarted) {
+         缓冲中（播到缺口等分片）仍如实显示。 */
+      if (!player._hgStarted || player._h264Buffering) {
         player.loadState = total > 0
           ? "正在加载 " + (loaded / 1048576).toFixed(1) + " / " + (total / 1048576).toFixed(1) + " MB"
           : "正在加载 " + (loaded / 1048576).toFixed(1) + " MB";
@@ -19112,12 +18806,6 @@ function genEnsurePreRule(src) {
   if (st.preRulePromise) return st.preRulePromise;
   var code = raw.preRule;
   if (typeof code !== "string" || !code.trim()) return Promise.reject(new Error("该规则没有 preRule"));
-  /* id63：preRule 也要去掉 js: 前缀再进 Worker——否则 js: 会被当成 JS 标签，
-     其后若是 let/const 声明即报“Lexical declaration cannot appear in a
-     single-statement context”（星芽 preRule 以 let 开头，分类直接失败；
-     醉色 preRule 以 var 开头，标签后接 var 合法，才没爆出来）。与 genJsOf 同款。 */
-  var t = code.trim();
-  if (t.slice(0, 3) === "js:") code = t.slice(3);
   st.preRulePromise = genRunPreRule(st, code).then(function () {
     st.preRuleDone = true;
     st.preRulePromise = null;
@@ -19134,28 +18822,12 @@ function genRunJs(st, code, ctx) {
   var resCode = "";
   var fetchErr = null;
   var rc = genRuleCtx(st);
-  /* id62: 入口预取（通用，不写源名/域名）。主线程先取一次真实地址（带 Referer，能过入门），
-     正文经 syncFetch 同步喂给 Worker——Worker 内同步 XHR 不带 Referer/Cookie，直接取会被入门拦。
-     占位符里的 host 由 preRule 的 config 定（主线程经 lastConfig 读，与规则自身的替换同值同法）。 */
-  var cfg = (typeof HikerSandbox.lastConfig === "function") ? (HikerSandbox.lastConfig() || {}) : {};
-  var host = (cfg && typeof cfg.host === "string") ? cfg.host : "";
-  var fetchUrl = url;
-  if (host && url.indexOf("hiker://empty##") >= 0) fetchUrl = url.replace("hiker://empty##", host);
-  var syncFetch = {};
-  /* id67：非 http(s) 地址不预取——桥（OkHttp）与直连都取不到 hiker:// 这类地址，
-     壳子里还会掉进 HikerWebFetch 的 WebView 兜底（无 onReceivedError 释放 latch，
-     等满 20 秒才回），每次预取白白耗掉 20 秒（同步桥时还冻住主线程；七猫的分类/
-     详情/搜索地址全是 hiker://empty##…，规则自己在 find_rule 里算真地址）。
-     跳过与预取失败的结果完全一致：resCode=""、syncFetch={}，只是 Worker 立即开跑。 */
-  var preP = (fetchUrl && /^https?:\/\//i.test(fetchUrl))
-    ? sandboxFetchText(fetchUrl, { timeoutMs: 25000 }).then(function (t) {
-        resCode = t;
-        if (t) { syncFetch[fetchUrl] = t; if (fetchUrl !== url) syncFetch[url] = t; }
-      }).catch(function (e) { fetchErr = e; })
+  var preP = url
+    ? sandboxFetchText(url, { timeoutMs: 25000 }).then(function (t) { resCode = t; }).catch(function (e) { fetchErr = e; })
     : Promise.resolve();
   return preP.then(function () {
     return HikerSandbox.run(code, st.vars, 30000, {
-      MY_URL: url, MY_PAGE: ctx.page || 1, KEY: ctx.key || "", resCode: resCode, syncFetch: syncFetch,
+      MY_URL: url, MY_PAGE: ctx.page || 1, KEY: ctx.key || "", resCode: resCode,
       MY_RULE: rc.MY_RULE, MY_KEY: ctx.key || "", pages: rc.pages,
       items: st.items || {}, params: ctx.params || {}
     });
@@ -20216,7 +19888,7 @@ var HikerSandbox = (function () {
     "    var pgName = u.slice(\"hiker://page/\".length).split(/[?#]/)[0];",
     "    return __syncThenable(JSON.stringify({ rule: __pageOf(pgName) }));",
     "  }",
-    "  if ((!opts || !opts.headers || Object.keys(opts.headers).length === 0) && (u in __syncFetch)) return __syncThenable(__syncFetch[u]); /* id64: 带 headers 的请求不用预取正文——预取没带规则的 headers（如登录 token），正文是未鉴权返回（如签名失败），用了就把 token 绕过去了。 */",
+    "  if (u in __syncFetch) return __syncThenable(__syncFetch[u]);",
     "  var p = __parseSuffix(u);",
     "  var o = opts || {};",
     "  var method = (o.method || p.opts.method || \"GET\").toUpperCase();",
@@ -20242,354 +19914,9 @@ var HikerSandbox = (function () {
     "  return fetchText(url, o);",
     "}",
     "function fetch(url, opts) { return fetchText(url, opts); }",
-    "// id57 P5: Hiker 解析垫片 pdfa/pdfh/pd（通用，不写源名/域名）。Worker 内无 DOMParser，改用自带轻量 HTML 解析 + 选择器；&& 为链式选择器，末段可为属性/Text/Html。",
-    "var __hikerDQ = String.fromCharCode(34);",
-    "var __hikerSQ = String.fromCharCode(39);",
-    "function __hikerIsWs(c) { var k = c.charCodeAt(0); return k === 32 || k === 9 || k === 10 || k === 13 || k === 12; }",
-    "function __hikerIsNameCh(c) { var k = c.charCodeAt(0); return (k >= 65 && k <= 90) || (k >= 97 && k <= 122) || (k >= 48 && k <= 57) || c === '-' || c === '_' || c === ':' || c === '.'; }",
-    "function __hikerDecode(s) {",
-    "  if (s.indexOf('&') < 0) return s;",
-    "  s = s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, __hikerDQ).replace(/&#39;/g, __hikerSQ).replace(/&apos;/g, __hikerSQ).replace(/&nbsp;/g, ' ');",
-    "  s = s.replace(/&#x([0-9a-fA-F]+);/g, function (m, h) { return String.fromCharCode(parseInt(h, 16)); });",
-    "  s = s.replace(/&#([0-9]+);/g, function (m, d) { return String.fromCharCode(+d); });",
-    "  return s.replace(/&amp;/g, '&');",
-    "}",
-    "function __hikerEl(tag, attrs, parent) { return { __hiker: true, tag: tag, attrs: attrs || {}, children: [], parent: parent || null, text: '' }; }",
-    "function __hikerParseAttrs(s) {",
-    "  var attrs = {};",
-    "  var i = 0, n = s.length;",
-    "  while (i < n) {",
-    "    while (i < n && __hikerIsWs(s.charAt(i))) i++;",
-    "    if (i >= n) break;",
-    "    var ns = i;",
-    "    while (i < n && !__hikerIsWs(s.charAt(i)) && s.charAt(i) !== '=' && s.charAt(i) !== '/' && s.charAt(i) !== '>') i++;",
-    "    var name = s.slice(ns, i).toLowerCase();",
-    "    if (!name) { i++; continue; }",
-    "    while (i < n && __hikerIsWs(s.charAt(i))) i++;",
-    "    var val = '';",
-    "    if (i < n && s.charAt(i) === '=') {",
-    "      i++;",
-    "      while (i < n && __hikerIsWs(s.charAt(i))) i++;",
-    "      var cc = (i < n) ? s.charCodeAt(i) : 0;",
-    "      if (cc === 34 || cc === 39) {",
-    "        var q = s.charAt(i);",
-    "        i++;",
-    "        var vs = i;",
-    "        var ve = s.indexOf(q, i);",
-    "        if (ve < 0) ve = n;",
-    "        val = s.slice(vs, ve);",
-    "        i = ve + 1;",
-    "      } else {",
-    "        var us = i;",
-    "        while (i < n && !__hikerIsWs(s.charAt(i)) && s.charAt(i) !== '>') i++;",
-    "        val = s.slice(us, i);",
-    "      }",
-    "    }",
-    "    attrs[name] = __hikerDecode(val);",
-    "  }",
-    "  return attrs;",
-    "}",
-    "function __hikerAddText(stack, s) {",
-    "  if (!s) return;",
-    "  var top = stack[stack.length - 1];",
-    "  var t = __hikerEl('#text', null, top);",
-    "  t.text = __hikerDecode(s);",
-    "  top.children.push(t);",
-    "}",
-    "function __hikerParseHtml(s) {",
-    "  var root = __hikerEl('#root', {}, null);",
-    "  var stack = [root];",
-    "  var voids = { area: 1, base: 1, br: 1, col: 1, embed: 1, hr: 1, img: 1, input: 1, link: 1, meta: 1, param: 1, source: 1, track: 1, wbr: 1 };",
-    "  var i = 0, n = s.length;",
-    "  while (i < n) {",
-    "    var lt = s.indexOf('<', i);",
-    "    if (lt < 0) { __hikerAddText(stack, s.slice(i)); break; }",
-    "    if (lt > i) __hikerAddText(stack, s.slice(i, lt));",
-    "    if (s.slice(lt, lt + 4) === '<!--') {",
-    "      var ce = s.indexOf('-->', lt + 4);",
-    "      i = ce < 0 ? n : ce + 3;",
-    "      continue;",
-    "    }",
-    "    var gt = s.indexOf('>', lt + 1);",
-    "    if (gt < 0) break;",
-    "    var inner = s.slice(lt + 1, gt);",
-    "    i = gt + 1;",
-    "    if (inner.charAt(0) === '!' || inner.charAt(0) === '?') continue;",
-    "    if (inner.charAt(0) === '/') {",
-    "      var cn = inner.slice(1).trim().toLowerCase().split(' ')[0];",
-    "      for (var d = stack.length - 1; d > 0; d--) {",
-    "        if (stack[d].tag === cn) { stack.length = d; break; }",
-    "      }",
-    "      continue;",
-    "    }",
-    "    var selfClose = false;",
-    "    if (inner.charAt(inner.length - 1) === '/') { selfClose = true; inner = inner.slice(0, inner.length - 1); }",
-    "    var p = 0;",
-    "    while (p < inner.length && __hikerIsWs(inner.charAt(p))) p++;",
-    "    var ps = p;",
-    "    while (p < inner.length && __hikerIsNameCh(inner.charAt(p))) p++;",
-    "    var tag = inner.slice(ps, p).toLowerCase();",
-    "    if (!tag) continue;",
-    "    var attrs = __hikerParseAttrs(inner.slice(p));",
-    "    var el = __hikerEl(tag, attrs, stack[stack.length - 1]);",
-    "    stack[stack.length - 1].children.push(el);",
-    "    if (!selfClose && !voids[tag]) {",
-    "      stack.push(el);",
-    "      if (tag === 'script' || tag === 'style') {",
-    "        var endTag = '</' + tag;",
-    "        var ei = s.toLowerCase().indexOf(endTag, i);",
-    "        if (ei >= 0) {",
-    "          __hikerAddText(stack, s.slice(i, ei));",
-    "          var ge = s.indexOf('>', ei);",
-    "          i = ge < 0 ? n : ge + 1;",
-    "          stack.pop();",
-    "        }",
-    "      }",
-    "    }",
-    "  }",
-    "  return root;",
-    "}",
-    "function __hikerTextOf(el) {",
-    "  if (el.tag === '#text') return el.text || '';",
-    "  var out = '';",
-    "  for (var i = 0; i < el.children.length; i++) out += __hikerTextOf(el.children[i]);",
-    "  return out;",
-    "}",
-    "function __hikerOuter(el) {",
-    "  if (el.tag === '#text') return el.text || '';",
-    "  var s = '<' + el.tag;",
-    "  for (var k in el.attrs) s += ' ' + k + '=' + __hikerDQ + el.attrs[k] + __hikerDQ;",
-    "  s += '>';",
-    "  for (var i = 0; i < el.children.length; i++) s += __hikerOuter(el.children[i]);",
-    "  s += '</' + el.tag + '>';",
-    "  return s;",
-    "}",
-    "function __hikerHtmlOf(el) {",
-    "  var out = '';",
-    "  for (var i = 0; i < el.children.length; i++) out += __hikerOuter(el.children[i]);",
-    "  return out;",
-    "}",
-    "function __hikerChildren(node) {",
-    "  var out = [];",
-    "  for (var i = 0; i < node.children.length; i++) { var c = node.children[i]; if (c.tag !== '#text') out.push(c); }",
-    "  return out;",
-    "}",
-    "function __hikerDescAll(node) {",
-    "  var out = [];",
-    "  (function walk(n) {",
-    "    for (var i = 0; i < n.children.length; i++) {",
-    "      var c = n.children[i];",
-    "      if (c.tag === '#text') continue;",
-    "      out.push(c);",
-    "      walk(c);",
-    "    }",
-    "  })(node);",
-    "  return out;",
-    "}",
-    "function __hikerSplitTop(s, ch) {",
-    "  var parts = [];",
-    "  var cur = '';",
-    "  var depth = 0, quote = '';",
-    "  for (var i = 0; i < s.length; i++) {",
-    "    var c = s.charAt(i);",
-    "    if (quote) { cur += c; if (c === quote) quote = ''; continue; }",
-    "    var cc = c.charCodeAt(0);",
-    "    if (cc === 34 || cc === 39) { quote = c; cur += c; continue; }",
-    "    if (c === '[' || c === '(') depth++;",
-    "    if (c === ']' || c === ')') depth--;",
-    "    if (depth === 0 && c === ch) { parts.push(cur); cur = ''; continue; }",
-    "    cur += c;",
-    "  }",
-    "  parts.push(cur);",
-    "  return parts;",
-    "}",
-    "function __hikerTokenize(group) {",
-    "  var toks = [];",
-    "  var cur = '';",
-    "  var depth = 0, quote = '';",
-    "  for (var i = 0; i < group.length; i++) {",
-    "    var c = group.charAt(i);",
-    "    if (quote) { cur += c; if (c === quote) quote = ''; continue; }",
-    "    var cc = c.charCodeAt(0);",
-    "    if (cc === 34 || cc === 39) { quote = c; cur += c; continue; }",
-    "    if (c === '[' || c === '(') depth++;",
-    "    if (c === ']' || c === ')') depth--;",
-    "    if (depth === 0 && c === '>') {",
-    "      if (cur.trim() !== '') toks.push(cur.trim());",
-    "      toks.push('>');",
-    "      cur = '';",
-    "      continue;",
-    "    }",
-    "    if (depth === 0 && __hikerIsWs(c)) {",
-    "      if (cur.trim() !== '') { toks.push(cur.trim()); cur = ''; }",
-    "      continue;",
-    "    }",
-    "    cur += c;",
-    "  }",
-    "  if (cur.trim() !== '') toks.push(cur.trim());",
-    "  return toks;",
-    "}",
-    "function __hikerMatchSimple(el, simple) {",
-    "  if (!el || !el.__hiker || el.tag === '#text' || el.tag === '#root') return false;",
-    "  var rest = simple;",
-    "  var has = null;",
-    "  var hi = rest.indexOf(':has(');",
-    "  if (hi >= 0) {",
-    "    var tail = rest.slice(hi + 5);",
-    "    var ci = tail.lastIndexOf(')');",
-    "    has = (ci >= 0 ? tail.slice(0, ci) : tail).trim();",
-    "    rest = rest.slice(0, hi);",
-    "  }",
-    "  var i = 0;",
-    "  if (i < rest.length && rest.charAt(i) !== '.' && rest.charAt(i) !== '#' && rest.charAt(i) !== '[') {",
-    "    var ts = i;",
-    "    while (i < rest.length && __hikerIsNameCh(rest.charAt(i))) i++;",
-    "    var tag = rest.slice(ts, i).toLowerCase();",
-    "    if (tag !== '' && tag !== '*' && el.tag !== tag) return false;",
-    "  }",
-    "  while (i < rest.length) {",
-    "    var c = rest.charAt(i);",
-    "    if (c === '.') {",
-    "      i++;",
-    "      var cs = i;",
-    "      while (i < rest.length && __hikerIsNameCh(rest.charAt(i))) i++;",
-    "      var cls = rest.slice(cs, i);",
-    "      if ((' ' + (el.attrs['class'] || '') + ' ').indexOf(' ' + cls + ' ') < 0) return false;",
-    "    } else if (c === '#') {",
-    "      i++;",
-    "      var is = i;",
-    "      while (i < rest.length && __hikerIsNameCh(rest.charAt(i))) i++;",
-    "      if ((el.attrs.id || '') !== rest.slice(is, i)) return false;",
-    "    } else if (c === '[') {",
-    "      var ce = rest.indexOf(']', i);",
-    "      if (ce < 0) return false;",
-    "      var inner = rest.slice(i + 1, ce);",
-    "      var eq = inner.indexOf('=');",
-    "      if (eq < 0) {",
-    "        if (!Object.prototype.hasOwnProperty.call(el.attrs, inner.trim().toLowerCase())) return false;",
-    "      } else {",
-    "        var an = inner.slice(0, eq).trim().toLowerCase();",
-    "        var av = inner.slice(eq + 1).trim();",
-    "        if (av.length >= 2 && ((av.charCodeAt(0) === 34 && av.charCodeAt(av.length - 1) === 34) || (av.charCodeAt(0) === 39 && av.charCodeAt(av.length - 1) === 39))) av = av.slice(1, av.length - 1);",
-    "        if (!Object.prototype.hasOwnProperty.call(el.attrs, an) || el.attrs[an] !== av) return false;",
-    "      }",
-    "      i = ce + 1;",
-    "    } else {",
-    "      i++;",
-    "    }",
-    "  }",
-    "  if (has) {",
-    "    if (__hikerQueryAll(el, has).length === 0) return false;",
-    "  }",
-    "  return true;",
-    "}",
-    "function __hikerQueryGroup(ctx, group) {",
-    "  var toks = __hikerTokenize(group);",
-    "  var steps = [];",
-    "  var pendingComb = ' ';",
-    "  for (var t = 0; t < toks.length; t++) {",
-    "    if (toks[t] === '>') { pendingComb = '>'; continue; }",
-    "    steps.push({ comb: pendingComb, simple: toks[t] });",
-    "    pendingComb = ' ';",
-    "  }",
-    "  var cur = [ctx];",
-    "  for (var s = 0; s < steps.length; s++) {",
-    "    var next = [];",
-    "    for (var j = 0; j < cur.length; j++) {",
-    "      var cands = (steps[s].comb === '>') ? __hikerChildren(cur[j]) : __hikerDescAll(cur[j]);",
-    "      for (var k = 0; k < cands.length; k++) {",
-    "        if (__hikerMatchSimple(cands[k], steps[s].simple)) next.push(cands[k]);",
-    "      }",
-    "    }",
-    "    cur = next;",
-    "    if (cur.length === 0) break;",
-    "  }",
-    "  return cur;",
-    "}",
-    "function __hikerQueryAll(ctx, seg) {",
-    "  var groups = __hikerSplitTop(seg, ',');",
-    "  var out = [];",
-    "  for (var g = 0; g < groups.length; g++) {",
-    "    var grp = groups[g].trim();",
-    "    if (!grp) continue;",
-    "    var found = __hikerQueryGroup(ctx, grp);",
-    "    for (var i = 0; i < found.length; i++) {",
-    "      if (out.indexOf(found[i]) < 0) out.push(found[i]);",
-    "    }",
-    "  }",
-    "  return out;",
-    "}",
-    "function __hikerDoc(html) {",
-    "  if (html != null && typeof html === 'object') {",
-    "    if (html.__hiker) return html;",
-    "    if (typeof html.toString === 'function') html = html.toString();",
-    "  }",
-    "  return __hikerParseHtml(String(html == null ? '' : html));",
-    "}",
-    "function __hikerExtract(el, name) {",
-    "  if (!el || !el.__hiker || el.tag === '#text' || el.tag === '#root') return '';",
-    "  var n = String(name).toLowerCase();",
-    "  if (n === 'text') return __hikerTextOf(el).trim();",
-    "  if (n === 'html') return __hikerHtmlOf(el);",
-    "  var v = el.attrs[n];",
-    "  return v == null ? '' : v;",
-    "}",
-    "function __hikerIsExtract(seg) {",
-    "  var s = String(seg).toLowerCase();",
-    "  if (s === 'text' || s === 'html') return true;",
-    "  if (s.indexOf('data-') === 0) return true;",
-    "  var attrs = '|title|href|src|alt|value|id|class|style|content|name|target|rel|type|placeholder|datetime|action|method|width|height|';",
-    "  return attrs.indexOf('|' + s + '|') >= 0;",
-    "}",
-    "function __hikerChain(html, sel) {",
-    "  var raw = String(sel == null ? '' : sel).split('&&');",
-    "  var parts = [];",
-    "  var i, j, k;",
-    "  for (i = 0; i < raw.length; i++) {",
-    "    var p = raw[i].trim();",
-    "    if (p !== '') parts.push(p);",
-    "  }",
-    "  var ctxs = [__hikerDoc(html)];",
-    "  var extract = null;",
-    "  for (i = 0; i < parts.length; i++) {",
-    "    if (i === parts.length - 1 && __hikerIsExtract(parts[i])) { extract = parts[i]; break; }",
-    "    var next = [];",
-    "    for (j = 0; j < ctxs.length; j++) {",
-    "      var found = __hikerQueryAll(ctxs[j], parts[i]);",
-    "      for (k = 0; k < found.length; k++) next.push(found[k]);",
-    "    }",
-    "    ctxs = next;",
-    "    if (ctxs.length === 0) break;",
-    "  }",
-    "  return { els: ctxs, extract: extract };",
-    "}",
-    "function pdfa(html, sel) {",
-    "  var r = __hikerChain(html, sel);",
-    "  if (r.extract) {",
-    "    var vals = [];",
-    "    for (var i = 0; i < r.els.length; i++) vals.push(__hikerExtract(r.els[i], r.extract));",
-    "    return vals;",
-    "  }",
-    "  return r.els;",
-    "}",
-    "function pdfh(html, sel) {",
-    "  var r = __hikerChain(html, sel);",
-    "  if (r.els.length === 0) return '';",
-    "  if (r.extract) return __hikerExtract(r.els[0], r.extract);",
-    "  return __hikerTextOf(r.els[0]).trim();",
-    "}",
-    "function pd(html, sel) { return pdfh(html, sel); }",
-    "// id61: Hiker config/confirm 垫片（通用，不写源名/域名）。Worker 内无 UI，confirm 静默返回 true，不弹框、不阻塞；config 为全局可读写对象，initConfig 合并写入。",
-    "var config = {};",
-    "function initConfig(obj) {",
-    "  if (!obj) return config;",
-    "  for (var k in obj) config[k] = obj[k];",
-    "  return config;",
-    "}",
-    "function confirm() { return true; }",
-    "function getVar(k, d) { var v = (k in __vars) ? __vars[k] : (d === undefined ? \"\" : d); return (v !== null && typeof v === \"object\") ? JSON.stringify(v) : v; } /* id64: Hiker vars 是字符串——对象读出时转 JSON 串，规则 JSON.parse(getVar) 才通。 */",
-    "function putVar(k, v) { __vars[k] = (v !== null && typeof v === \"object\") ? JSON.stringify(v) : v; } /* id64: 对象存成 JSON 串。 */",
-    "function setVar(k, v) { __vars[k] = (v !== null && typeof v === \"object\") ? JSON.stringify(v) : v; } /* id64: 同 putVar。 */",
+    "function getVar(k, d) { return (k in __vars) ? __vars[k] : (d === undefined ? \"\" : d); }",
+    "function putVar(k, v) { __vars[k] = v; }",
+    "function setVar(k, v) { __vars[k] = v; }",
     "function getItem(k, d) { return (k in __items) ? __items[k] : (d === undefined ? \"\" : d); } /* v36 P3：Hiker 持久存储（主线程按源隔离、存 localStorage）。 */",
     "function setItem(k, v) { __items[k] = String(v); }",
     "function getMyVar(k, d) { return getVar(k, d); } /* v36 P3：与 getVar/putVar 同一个 vars 表。 */",
@@ -20601,7 +19928,7 @@ var HikerSandbox = (function () {
     "function setResult(v) {",
     "  if (__done[__runId]) return;",
     "  __done[__runId] = true;",
-    "  self.postMessage({ type: \"result\", id: __runId, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, refresh: __refresh, config: config });",
+    "  self.postMessage({ type: \"result\", id: __runId, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, refresh: __refresh });",
     "}",
     "function $(sel) {",
     "  function cap(kind, fn) {",
@@ -20651,7 +19978,7 @@ var HikerSandbox = (function () {
     "      r.then(function (v) {",
     "        if (__done[m.id]) return;",
     "        __done[m.id] = true;",
-    "        self.postMessage({ type: \"result\", id: m.id, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, refresh: __refresh, config: config });",
+    "        self.postMessage({ type: \"result\", id: m.id, ok: true, value: (v === undefined ? null : v), captured: __captured, vars: __vars, items: __items, refresh: __refresh });",
     "      }, function (err) {",
     "        if (__done[m.id]) return;",
     "        __done[m.id] = true;",
@@ -20659,7 +19986,7 @@ var HikerSandbox = (function () {
     "      });",
     "    } else if (!__done[m.id]) {",
     "      __done[m.id] = true;",
-    "      self.postMessage({ type: \"result\", id: m.id, ok: true, value: (r === undefined ? null : r), captured: __captured, vars: __vars, items: __items, refresh: __refresh, config: config });",
+    "      self.postMessage({ type: \"result\", id: m.id, ok: true, value: (r === undefined ? null : r), captured: __captured, vars: __vars, items: __items, refresh: __refresh });",
     "    }",
     "  } catch (err) {",
     "    if (__done[m.id]) return;",
@@ -20696,88 +20023,12 @@ var HikerSandbox = (function () {
     "  }",
     "  return out;",
     "}",
-    "function base64Decode(s) { /* id65: base64 解码（UTF-8 安全），与 base64Encode 配对，供规则 lazyRule 解密用。 */",
-    "  var str = String(s == null ? '' : s);",
-    "  var table = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';",
-    "  var clean = '';",
-    "  var i, c;",
-    "  for (i = 0; i < str.length; i++) {",
-    "    c = str.charAt(i);",
-    "    if (table.indexOf(c) >= 0 || c === '=') clean += c;",
-    "  }",
-    "  var bytes = [];",
-    "  for (i = 0; i + 3 < clean.length; i += 4) {",
-    "    var c0 = table.indexOf(clean.charAt(i));",
-    "    var c1 = table.indexOf(clean.charAt(i + 1));",
-    "    var c2 = clean.charAt(i + 2) === '=' ? 0 : table.indexOf(clean.charAt(i + 2));",
-    "    var c3 = clean.charAt(i + 3) === '=' ? 0 : table.indexOf(clean.charAt(i + 3));",
-    "    bytes.push(((c0 << 2) | (c1 >> 4)) & 255);",
-    "    if (clean.charAt(i + 2) !== '=') bytes.push((((c1 & 15) << 4) | (c2 >> 2)) & 255);",
-    "    if (clean.charAt(i + 3) !== '=') bytes.push((((c2 & 3) << 6) | c3) & 255);",
-    "  }",
-    "  var out = '';",
-    "  i = 0;",
-    "  while (i < bytes.length) {",
-    "    var b0 = bytes[i];",
-    "    if (b0 < 128) { out += String.fromCharCode(b0); i += 1; }",
-    "    else if ((b0 & 224) === 192 && i + 1 < bytes.length) { out += String.fromCharCode(((b0 & 31) << 6) | (bytes[i + 1] & 63)); i += 2; }",
-    "    else if ((b0 & 240) === 224 && i + 2 < bytes.length) { out += String.fromCharCode(((b0 & 15) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63)); i += 3; }",
-    "    else if ((b0 & 248) === 240 && i + 3 < bytes.length) { var cp = (((b0 & 7) << 18) | ((bytes[i + 1] & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63)) - 65536; out += String.fromCharCode(55296 + (cp >> 10), 56320 + (cp & 1023)); i += 4; }",
-    "    else { i += 1; }",
-    "  }",
-    "  return out;",
-    "}",
     "function toast(m) { /* v72：Worker 无 UI，toast 静默（规则函数页调它不报错即可）。 */ }",
     "function log(m) { /* v72：Worker 日志静默（规则 catch 里调 log 不报错即可）。 */ }",
     "var __reqCache = {}; /* v72：$.require(name) 的页模块缓存，同一页只加载一次。 */",
-    "// id65: 内置 auto 模板（通用 CMS 式列表/详情页，不写站名/模板名）。$.require('hiker://page/auto...') 返回 {autoPage}；autoPage 按页面结构自动识别列表页/详情页，调 setResult 推数组。",
-    "function __autoList(h) { /* id65: 列表页——CMS 式 vodlist 结构，每条取 href/title/data-original/actors/status。 */",
-    "  var d = [];",
-    "  var items = pdfa(h, '.stui-vodlist&&li');",
-    "  var i, href, title, img, desc, status;",
-    "  for (i = 0; i < items.length; i++) {",
-    "    href = pdfh(items[i], '.stui-vodlist__thumb&&href');",
-    "    title = pdfh(items[i], '.stui-vodlist__thumb&&title');",
-    "    img = pdfh(items[i], '.stui-vodlist__thumb&&data-original');",
-    "    if (!img) img = pdfh(items[i], '.stui-vodlist__thumb&&src');",
-    "    desc = pdfh(items[i], '.pic-text&&Text'); /* id65 打回重修：副标题取 status（.pic-text），不取 actors（.stui-vodlist__detail p 是演员行）。 */",
-    "    if (href && title) d.push({url: href, title: title, img: img, desc: desc});",
-    "  }",
-    "  setResult(d);",
-    "  return d;",
-    "}",
-    "function __autoDetail(h) { /* id65: 详情页——取第一条线路的 playlist，每集地址拼上本 run 捕获的最新 lazyRule 标记 [LAZY:n]。 */",
-    "  var d = [];",
-    "  var lazyId = null;",
-    "  var id;",
-    "  for (id in __captured) { if (__captured[id] && __captured[id].kind === 'lazy') lazyId = id; }",
-    "  var pls = pdfa(h, '.stui-content__playlist');",
-    "  if (pls.length === 0) { setResult(d); return d; }",
-    "  var hrefs = pdfa(pls[0], 'a&&href');",
-    "  var names = pdfa(pls[0], 'a&&Text');",
-    "  var cover = pdfh(h, '.stui-content__thumb img&&data-original');",
-    "  if (!cover) cover = pdfh(h, '.stui-content__thumb img&&src');",
-    "  var i, url;",
-    "  for (i = 0; i < hrefs.length; i++) {",
-    "    if (!hrefs[i]) continue;",
-    "    url = hrefs[i];",
-    "    if (lazyId !== null) url = url + '[LAZY:' + lazyId + ']';",
-    "    d.push({title: (names[i] || ('第' + (i + 1) + '集')), url: url, col_type: 'text_4', desc: '', pic_url: cover});",
-    "  }",
-    "  setResult(d);",
-    "  return d;",
-    "}",
-    "function __autoPage(h) { /* id65: autoPage 入口——有 playlist 按详情页、有 vodlist 按列表页，都没有推空数组。 */",
-    "  var s = String(h == null ? '' : h);",
-    "  if (s.indexOf('stui-content__playlist') >= 0) return __autoDetail(s);",
-    "  if (s.indexOf('stui-vodlist') >= 0) return __autoList(s);",
-    "  setResult([]);",
-    "  return [];",
-    "}",
     "function __requirePage(name) { /* v72：Hiker $.require(name)，加载规则 pages 里名为 name 的函数页，返回其 $.exports（如 hanshu 的 {req, replaceString}）。 */",
     "  var key = String(name);",
     "  if (__reqCache[key]) return __reqCache[key];",
-    "  if (key.indexOf('hiker://page/auto') === 0) { var ae = {autoPage: __autoPage}; __reqCache[key] = ae; return ae; } /* id65: 内置 auto 模板——$.require('hiker://page/auto...') 不走 pages，直接给通用 autoPage。?rule= 里的模板名不写死、不校验。 */",
     "  var code = __pageOf(key);",
     "  var $m = {};",
     "  var fn = new Function(\"$\", code);",
@@ -20859,7 +20110,7 @@ var HikerSandbox = (function () {
     "self.postMessage({ type: \"ready\" });"
   ].join("\n");
   var worker = null, seq = 0, pending = {}, ready = false, readyWaiters = [];
-  var lastCaptured = {}, lastVars = null, lastItems = null, lastRefresh = false, lastConfig = null; /* v36 P3, id62: config 回传（preRule 定下的 host 等） */
+  var lastCaptured = {}, lastVars = null, lastItems = null, lastRefresh = false; /* v36 P3 */
   function ensure() {
     if (worker) return worker;
     var blob = new Blob([WORKER_SRC + "\nvar Packages = (" + __v36PackagesShim.toString() + ")();"], { type: "text/javascript" }); /* v36 P3：Packages 垫片（同步 AES-GCM）拼进 Worker。 */
@@ -20883,7 +20134,7 @@ var HikerSandbox = (function () {
         if (!pr) return;
         delete pending[m.id];
         clearTimeout(pr.timer);
-        if (m.ok) { lastCaptured = m.captured || {}; lastVars = m.vars || null; lastItems = m.items || null; lastRefresh = !!m.refresh; lastConfig = m.config || null; }
+        if (m.ok) { lastCaptured = m.captured || {}; lastVars = m.vars || null; lastItems = m.items || null; lastRefresh = !!m.refresh; }
         if (m.ok) pr.resolve(m.value); else pr.reject(new Error(m.error || "沙箱执行失败"));
         return;
       }
@@ -20918,7 +20169,7 @@ var HikerSandbox = (function () {
     ensure();
     var id = ++seq;
     var ms = timeoutMs || 30000;
-    lastCaptured = {}; lastVars = null; lastItems = null; lastRefresh = false; lastConfig = null;
+    lastCaptured = {}; lastVars = null; lastItems = null; lastRefresh = false;
     return whenReady().then(function () {
       return new Promise(function (resolve, reject) {
         var timer = setTimeout(function () {
@@ -20941,8 +20192,7 @@ var HikerSandbox = (function () {
     lastCaptured: function () { return lastCaptured; },
     lastVars: function () { return lastVars; },
     lastItems: function () { return lastItems; },
-    lastRefresh: function () { return lastRefresh; },
-    lastConfig: function () { return lastConfig; } };
+    lastRefresh: function () { return lastRefresh; } };
 })();
 
 /* ---------------- 清单 ---------------- */
