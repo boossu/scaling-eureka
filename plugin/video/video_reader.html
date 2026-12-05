@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 100;
+var PLUGIN_VERSION = 101;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -13634,6 +13634,28 @@ function h264ScanNals(buf) {
   }
   return nals;
 }
+/* v101：HEVC 版扫 NAL——NAL 头 2 字节，类型是首字节 (b0>>1)&0x3f
+   （H.264 是 1 字节头、类型 b0&0x1f）。起始码扫描与 H.264 版同款。 */
+function hevcScanNals(buf) {
+  var nals = [], i = 0, n = buf.length;
+  var findSc = function (from) {
+    for (var j = from; j + 2 < n; j++) {
+      if (buf[j] === 0 && buf[j + 1] === 0 && buf[j + 2] === 1) return { pos: j, len: 3 };
+      if (j + 3 < n && buf[j] === 0 && buf[j + 1] === 0 && buf[j + 2] === 0 && buf[j + 3] === 1) return { pos: j, len: 4 };
+    }
+    return null;
+  };
+  var sc = findSc(0);
+  while (sc) {
+    var next = findSc(sc.pos + sc.len);
+    var end = next ? next.pos : n;
+    var hdr = sc.pos + sc.len;
+    if (end > hdr) nals.push({ type: (buf[hdr] >> 1) & 0x3f, start: sc.pos, end: end });
+    if (!next) break;
+    sc = next;
+  }
+  return nals;
+}
 /* 把 NAL 列表按 AU 分组。规则（七猫实测 + 通用流）：
    - AUD（9）恒起新 AU；slice（1/5）若当前 AU 已有 slice 则起新 AU；
    - SPS/PPS（7/8）若当前 AU 已有 slice 则起新 AU（它们属于下一个 slice）；
@@ -13673,12 +13695,51 @@ function h264GroupAUs(nals, pesPtsSec, frameIntervalSec, lastPtsSec) {
   }
   return aus;
 }
+/* v101：HEVC 版按 AU 分组（与 h264GroupAUs 同款结构，类型号按 HEVC）：
+   - AUD（35）恒起新 AU；VCL（0-31）若当前 AU 已有 slice 则起新 AU；
+   - VPS/SPS/PPS（32/33/34）若当前 AU 已有 slice 则起新 AU；
+   - 其余非 VCL（SEI 等）跟当前 AU。
+   AU 带 sync 标志（含 IDR NAL type 19/20 即关键帧，供播放器 seek 找同步点）。 */
+function hevcGroupAUs(nals, pesPtsSec, frameIntervalSec, lastPtsSec) {
+  var aus = [], cur = null, curHasSlice = false, curHasIdr = false, curPts = null;
+  var emit = function () {
+    if (cur && cur.length) aus.push({ nals: cur, ptsSec: curPts, sync: curHasIdr });
+    cur = null; curHasSlice = false; curHasIdr = false; curPts = null;
+  };
+  for (var i = 0; i < nals.length; i++) {
+    var nal = nals[i], t = nal.type;
+    if (t === 35) { emit(); cur = [nal]; curPts = (pesPtsSec != null ? pesPtsSec : (lastPtsSec != null ? lastPtsSec + frameIntervalSec : 0)); }
+    else if (t <= 31) {
+      if (curHasSlice) { emit(); cur = [nal]; curPts = (pesPtsSec != null ? pesPtsSec : (lastPtsSec != null ? lastPtsSec + frameIntervalSec : 0)); }
+      else { if (!cur) { cur = []; curPts = (pesPtsSec != null ? pesPtsSec : (lastPtsSec != null ? lastPtsSec + frameIntervalSec : 0)); } cur.push(nal); }
+      curHasSlice = true;
+      if (t === 19 || t === 20) curHasIdr = true;
+    } else if (t === 32 || t === 33 || t === 34) {
+      if (curHasSlice) { emit(); cur = [nal]; curPts = (pesPtsSec != null ? pesPtsSec : (lastPtsSec != null ? lastPtsSec + frameIntervalSec : 0)); }
+      else { if (!cur) { cur = []; curPts = (pesPtsSec != null ? pesPtsSec : (lastPtsSec != null ? lastPtsSec + frameIntervalSec : 0)); } cur.push(nal); }
+    } else {
+      if (!cur) { cur = []; curPts = (pesPtsSec != null ? pesPtsSec : (lastPtsSec != null ? lastPtsSec + frameIntervalSec : 0)); }
+      cur.push(nal);
+    }
+    /* 同一 PES 内第二个起的 AU 没有独立 PTS：用上一 AU 的 PTS + 帧间隔。 */
+    if (aus.length && cur && curPts == null) curPts = 0;
+  }
+  emit();
+  /* 修正同一 PES 内后续 AU 的 PTS：第一个 AU 用 PES PTS，后面的依次 +帧间隔。 */
+  var base = pesPtsSec;
+  for (var j = 0; j < aus.length; j++) {
+    if (j === 0) { if (aus[j].ptsSec == null) aus[j].ptsSec = base != null ? base : (lastPtsSec != null ? lastPtsSec + frameIntervalSec : 0); }
+    else aus[j].ptsSec = aus[j - 1].ptsSec + frameIntervalSec;
+  }
+  return aus;
+}
 /* 解一个 TS 分片。返回 { aus:[{data:Uint8Array(AnnexB), ptsSec}], audio:[{data:Uint8Array(ADTS整帧), ptsSec}],
    audioInfo:{profile,samplingFreqIndex,channels,sampleRate}|null, firstPtsSec }。
    跨 PES 拆开的 NAL/ADTS 用 pending 续接；丢包（continuity 不连续）时丢弃当前 PES 续接。 */
 function h264DemuxTs(bytes) {
   var aus = [], audio = [], audioInfo = null;
   var pmtPid = -1, videoPid = -1, audioPid = -1;
+  var videoCodec = ""; /* v101：PMT 里的视频流类型：0x1b=H.264，0x24=HEVC；供贴片时定解码器。 */
   var pesBuf = {}, pesPts = {}, pesStream = {}, pesCont = {}, pendingVideo = null, pendingVideoPts = null, pendingAudio = null;
   var lastPtsSec = null, frameIntervalSec = 1 / 30;
   var firstPtsSec = null;
@@ -13691,14 +13752,14 @@ function h264DemuxTs(bytes) {
     if (pid === videoPid) {
       var full = pendingVideo ? concatU8(pendingVideo, buf) : buf;
       var startPts = pendingVideoPts != null ? pendingVideoPts : pts;
-      var nals = h264ScanNals(full);
+      var nals = (videoCodec === "hevc") ? hevcScanNals(full) : h264ScanNals(full);
       if (!nals.length) { pendingVideo = full; pendingVideoPts = startPts; return; }
       /* 最后一个 NAL 若被截断（PES 尾部无起始码收尾且长度可疑）不做特殊处理：
          编码器按 AU 对齐 PES，尾 NAL 完整；跨 PES 拆 NAL 时下一 PES 会续接。
          这里用“最后一个 NAL 是否以 00 00 01 开头且长度>0”即完整——无法判断截断，
          故不续接，只在 nals 为空时续接。 */
       pendingVideo = null; pendingVideoPts = null;
-      var grouped = h264GroupAUs(nals, startPts, frameIntervalSec, lastPtsSec);
+      var grouped = (videoCodec === "hevc") ? hevcGroupAUs(nals, startPts, frameIntervalSec, lastPtsSec) : h264GroupAUs(nals, startPts, frameIntervalSec, lastPtsSec);
       for (var i = 0; i < grouped.length; i++) {
         var g = grouped[i];
         var parts = [], total = 0;
@@ -13795,7 +13856,8 @@ function h264DemuxTs(bytes) {
           var st = s2[p2];
           var epid = ((s2[p2 + 1] & 0x1f) << 8) | s2[p2 + 2];
           var eil = ((s2[p2 + 3] & 0x0f) << 8) | s2[p2 + 4];
-          if (st === 0x1b) videoPid = epid;
+          if (st === 0x1b) { videoPid = epid; videoCodec = "h264"; }
+          else if (st === 0x24) { videoPid = epid; videoCodec = "hevc"; }
           else if (st === 0x0f) audioPid = epid;
           p2 += 5 + eil;
         }
@@ -13827,7 +13889,7 @@ function h264DemuxTs(bytes) {
   }
   flushPes(videoPid);
   flushPes(audioPid);
-  return { aus: aus, audio: audio, audioInfo: audioInfo, firstPtsSec: firstPtsSec };
+  return { aus: aus, audio: audio, audioInfo: audioInfo, firstPtsSec: firstPtsSec, videoCodec: videoCodec };
 }
 function concatU8(a, b) {
   var out = new Uint8Array(a.length + b.length);
@@ -14119,6 +14181,8 @@ var H264Mod = {
   demuxTs: h264DemuxTs,
   scanNals: h264ScanNals,
   groupAUs: h264GroupAUs,
+  scanNalsHevc: hevcScanNals,
+  groupAUsHevc: hevcGroupAUs,
   fmp4Init: h264Fmp4Init,
   fmp4Media: h264Fmp4Media,
   adtsAsc: h264AdtsAsc,
@@ -14171,6 +14235,13 @@ function H264WasmPlayer(canvas, events) {
   this.audioQueueIdx = 0;
   this.h264Api = null;
   this.decoderPtr = 0;
+  /* v101：HEVC 路——videoCodec 由首个分片的 PMT 定（h264/hevc）；hevcDecoder 是
+     libde265 单例（与 HevcFallbackPlayer 共用，getHevcDecoder 缓存），首个 HEVC
+     分片到时懒加载，换集时 resetEpisode flush 清态（不销毁单例）。 */
+  this.videoCodec = "";
+  this.hevcDecoder = null;
+  this._hevcLoading = false;
+  this._hevcFailed = false;
   this.state = "idle";
   this.destroyed = false;
   this.aus = [];
@@ -14341,6 +14412,12 @@ H264WasmPlayer.prototype.decryptSegment = function (bytes, keyBytes, iv) {
 H264WasmPlayer.prototype.resetEpisode = function () {
   if (this.decoderPtr && this.h264Api) { try { this.h264Api.destroy(this.decoderPtr); } catch (e) {} }
   this.decoderPtr = 0;
+  /* v101：HEVC 换集清态——flush 共享 libde265 解码器，丢掉上集 DPB 里的帧；
+     单例本身不销毁（HevcFallbackPlayer 还要用），引用留着下集复用。 */
+  if (this.hevcDecoder) { try { this.hevcDecoder.flush(); } catch (e) {} }
+  this.videoCodec = "";
+  this._hevcLoading = false;
+  this._hevcFailed = false;
   this.aus = []; this.ptsSorted = []; this.displayOrder = []; this.displayIndexOf = []; this.isSync = [];
   this.durationSec = 0; this.videoW = 0; this.videoH = 0;
   this.feedIndex = 0; this.displayCounter = 0; this.fedDisplayPts = 0;
@@ -14371,6 +14448,30 @@ H264WasmPlayer.prototype.resetEpisode = function () {
   this.mediaSource = null; this.audioSb = null;
   this.audioQueue = []; this.audioQueueIdx = 0;
   this.audioFailed = false; this.audioAttached = false;
+};
+
+/* v101：HEVC 解码器懒加载（libde265，与 HevcFallbackPlayer 共用同一单例）。
+   首个 HEVC 分片到时才加载；换集时 resetEpisode 已 flush 清态。
+   加载失败：起播前拒 readyPromise（load 的 catch 走现有错误路），起播后置 error。 */
+H264WasmPlayer.prototype._ensureHevcDecoder = function () {
+  if (this.hevcDecoder || this._hevcLoading) return;
+  this._hevcLoading = true;
+  var self = this;
+  var seq = this.loadSeq;
+  getHevcDecoder().then(function (d) {
+    self._hevcLoading = false;
+    if (seq !== self.loadSeq || self.destroyed) return;
+    self.hevcDecoder = d;
+    if (typeof genDiagSet === "function") genDiagSet("wasm", "ok", "libde265 HEVC 已加载");
+  }).catch(function (e) {
+    self._hevcLoading = false;
+    self._hevcFailed = true;
+    if (seq !== self.loadSeq || self.destroyed) return;
+    var m = "libde265 加载失败：" + (e && e.message ? e.message : String(e));
+    if (typeof genDiagSet === "function") genDiagSet("wasm", "fail", m);
+    if (!self._started && self._readyReject) { var rj = self._readyReject; self._readyResolve = null; self._readyReject = null; rj(new Error(m)); }
+    else if (self._started) { self.setState("error", m); if (self.events.onError) self.events.onError(m); }
+  });
 };
 
 H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
@@ -14611,13 +14712,18 @@ H264WasmPlayer.prototype.tryAppendStreaming = function () {
       if (this.events.onAudio) this.events.onAudio("failed", "这集没有音频轨");
     }
     if (!this._seekReload && typeof genDiagSet === "function") {
-      genDiagSet("decode", "ok", "H.264 · " + this.aus.length + " 帧 · " + (this._audioFrameCount ? this._audioFrameCount + " 音频帧" : "无音频"));
+      genDiagSet("decode", "ok", (this.videoCodec === "hevc" ? "HEVC" : "H.264") + " · " + this.aus.length + " 帧 · " + (this._audioFrameCount ? this._audioFrameCount + " 音频帧" : "无音频"));
       genDiagSet("fetchAll", "ok", "已取回 " + total + " 个分片 · " + (this.bytesLoaded / 1048576).toFixed(1) + " MB · 边播边取");
     }
   }
 };
 
 H264WasmPlayer.prototype._appendSegmentStreaming = function (idx, dm) {
+  /* v101：首个带编码信息的分片定下本集编码；HEVC 时懒加载 libde265（OpenH264 只解 H.264）。 */
+  if (dm.videoCodec && !this.videoCodec) {
+    this.videoCodec = dm.videoCodec;
+    if (dm.videoCodec === "hevc") this._ensureHevcDecoder();
+  }
   /* 视频 AU：新分片内按 PTS 排显示序，接在已有显示序尾巴上。 */
   var base = this.aus.length;
   var n = dm.aus.length, i, r;
@@ -14698,6 +14804,24 @@ H264WasmPlayer.prototype.feedAu = function (idx) {
   if (!this.decoderPtr || !this.h264Api) return;
   var au = this.aus[idx];
   if (!au) return;
+  /* v101：HEVC 路——libde265 增量接口：feed 一个 AU（AnnexB），drain 取显示序帧，
+     pts 按 displayCounter 依次配（与 HevcFallbackPlayer.drainFrames 同款）。
+     解码器还在加载时返回，等下一轮 decodeLoop。 */
+  if (this.videoCodec === "hevc") {
+    if (!this.hevcDecoder) return;
+    try { this.hevcDecoder.feed(au.data); } catch (e) { return; }
+    var frames = this.hevcDecoder.drain();
+    for (var i = 0; i < frames.length; i++) {
+      if (this.displayCounter >= this.ptsSorted.length) break;
+      var f = frames[i];
+      this.frameQueue.push({ frame: f, pts: this.ptsSorted[this.displayCounter] || 0 });
+      this.displayCounter += 1;
+      if (this.videoW === 0) { this.videoW = f.width; this.videoH = f.height; }
+    }
+    var dp = this.ptsSorted[this.displayIndexOf[idx] || 0] || 0;
+    if (dp > this.fedDisplayPts) this.fedDisplayPts = dp;
+    return;
+  }
   var code = this.h264Api.decodeBytes(this.decoderPtr, au.data, Math.round(au.ptsSec * 1e6));
   if (code === 1) {
     var f = this.h264Api.takeFrame(this.decoderPtr);
@@ -14712,6 +14836,20 @@ H264WasmPlayer.prototype.feedAu = function (idx) {
 };
 
 H264WasmPlayer.prototype.flushDrain = function () {
+  /* v101：HEVC 路——libde265 flush 取 DPB 里剩下的帧，pts 按 displayCounter 依次配。 */
+  if (this.videoCodec === "hevc") {
+    if (!this.hevcDecoder || this._flushed) return;
+    this._flushed = true;
+    var frames = this.hevcDecoder.flush();
+    for (var i = 0; i < frames.length; i++) {
+      if (this.displayCounter >= this.ptsSorted.length) break;
+      var fr = frames[i];
+      this.frameQueue.push({ frame: fr, pts: this.ptsSorted[this.displayCounter] || 0 });
+      this.displayCounter += 1;
+      if (this.videoW === 0) { this.videoW = fr.width; this.videoH = fr.height; }
+    }
+    return;
+  }
   if (!this.decoderPtr || !this.h264Api || this._flushed) return;
   this._flushed = true;
   for (var i = 0; i < 10; i++) {
@@ -14778,12 +14916,17 @@ H264WasmPlayer.prototype.displayTick = function () {
   }
   if (frame && this.renderer) {
     try {
-      /* OpenH264 出 y/u/v（已去 stride）；渲染器要 y/cb/cr + 色度宽高。 */
-      this.renderer.render({
-        width: frame.width, height: frame.height,
-        y: frame.y, cb: frame.u, cr: frame.v,
-        chromaWidth: frame.width >> 1, chromaHeight: frame.height >> 1, bitDepth: 8
-      });
+      if (this.videoCodec === "hevc") {
+        /* v101：libde265 帧自带 y/cb/cr + bitDepth，renderer 的 toU8 直接处理位深（与 HevcFallbackPlayer 同款）。 */
+        this.renderer.render(frame);
+      } else {
+        /* OpenH264 出 y/u/v（已去 stride）；渲染器要 y/cb/cr + 色度宽高。 */
+        this.renderer.render({
+          width: frame.width, height: frame.height,
+          y: frame.y, cb: frame.u, cr: frame.v,
+          chromaWidth: frame.width >> 1, chromaHeight: frame.height >> 1, bitDepth: 8
+        });
+      }
     } catch (e) {
       var msg = "画面渲染失败：" + (e instanceof Error ? e.message : String(e));
       this.setState("error", msg);
@@ -14867,6 +15010,7 @@ H264WasmPlayer.prototype.seek = function (seconds) {
   if (this.aus.length && target >= this._readyBasePts - 0.05 && target <= this._maxPts + 0.05) {
     var r = findSeekSync(this.ptsSorted, this.displayOrder, this.isSync, this.displayIndexOf, target);
     if (this.decoderPtr && this.h264Api) { try { this.h264Api.flush(this.decoderPtr); } catch (e) {} }
+    if (this.hevcDecoder) { try { this.hevcDecoder.flush(); } catch (e) {} } /* v101：HEVC 原地快进也清 DPB。 */
     this.frameQueue = [];
     this.displayCounter = r.displayRank;
     this.feedIndex = r.syncDecode;
