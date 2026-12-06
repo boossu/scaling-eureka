@@ -26,7 +26,8 @@ jobs:
           URL="${{ github.event.inputs.url }}"
           echo "URL=$URL"
           UA="Mozilla/5.0 (Linux; Android 15; V2338A) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
-          code=$(curl -sS -D headers.txt -o playlist.m3u8 -w "%{http_code}" -A "$UA" --max-time 30 "$URL" || echo "CURL_FAIL")
+          REF="https://jise7.com/"
+          code=$(curl -sS -D headers.txt -o playlist.m3u8 -w "%{http_code}" -A "$UA" -e "$REF" --max-time 30 "$URL" || echo "CURL_FAIL")
           echo "playlist_status=$code"
           echo "--- response headers ---"
           cat headers.txt || true
@@ -51,7 +52,7 @@ jobs:
               if [ -z "$seg" ]; then echo "seg$n: MISSING"; continue; fi
               if [ "${seg#http}" != "$seg" ]; then segurl="$seg"; else segurl="$base/$seg"; fi
               echo "seg$n url=$segurl"
-              segcode=$(curl -sS -D "seg${n}.headers" -o "seg${n}.ts" -w "%{http_code}" -A "$UA" --max-time 30 -r 0-1023 "$segurl" || echo "CURL_FAIL")
+              segcode=$(curl -sS -D "seg${n}.headers" -o "seg${n}.ts" -w "%{http_code}" -A "$UA" -e "$REF" --max-time 30 -r 0-1023 "$segurl" || echo "CURL_FAIL")
               echo "seg$n status=$segcode size=$(stat -c%s "seg${n}.ts" 2>/dev/null || echo 0)"
               grep -i -m1 'content-type\|content-length\|content-range' "seg${n}.headers" || true
             done
