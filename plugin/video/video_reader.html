@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 102;
+var PLUGIN_VERSION = 103;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -19018,7 +19018,7 @@ function genNormCard(o) {
   var desc = "";
   if (typeof o.desc === "string" && o.desc) desc = o.desc;
   else if (typeof o.content === "string" && o.content) desc = o.content;
-  return { title: title, cover: cover, desc: desc, ref: url };
+  return { title: title, cover: cover, desc: desc, ref: url, col_type: (typeof o.col_type === "string" ? o.col_type : "") };
 }
 function genNormEp(o, i) {
   if (!o || typeof o !== "object") return null;
@@ -19373,6 +19373,21 @@ function genOpenPage(src, st, card, pageName) {
     showView("browse");
   });
 }
+/* id76：海阔 col_type 'input' 的 url 是模板（形如 '...&s='+input），input 为用户输入的关键词占位；解析出真正地址。 */
+function genResolveInputUrl(ref, q) {
+  var s = String(ref || "");
+  var qi = s.lastIndexOf("+input");
+  if (qi < 0) return s;
+  var pre = s.slice(0, qi);
+  if (pre.charAt(pre.length - 1) === "'" || pre.charAt(pre.length - 1) === '"') pre = pre.slice(0, -1);
+  if (pre.charAt(0) === "'" || pre.charAt(0) === '"') pre = pre.slice(1);
+  return pre + encodeURIComponent(q);
+}
+/* id76：规则自带搜索（search_url + searchFind）时，浏览页顶栏已有搜索框；列表里的 input 项不再重复画。 */
+function genHasSearch(src) {
+  var raw = (src && src.def && src.def.raw) || {};
+  return typeof raw.search_url === "string" && raw.search_url.trim() && typeof raw.searchFind === "string" && raw.searchFind.trim();
+}
 function genOpenCard(srcId, card) {
   /* v40 (QQ模式)：点卡手势里先解锁回落音频元素（同 hgOpenDetail）。 */
   unlockFallbackAudioInGesture();
@@ -19605,10 +19620,11 @@ function renderGenCardsInto(list, st, src) {
      首页/分类 nav cards carry the same <b>/<font> markup in their titles
      and showed it literally (the exact complaint). Card objects untouched;
      genOpenCard still gets the raw card, so detail/playback see v35 data. */
-  var chips = [], posters = [];
+  var chips = [], posters = [], inputs = [];
   for (var i = 0; i < st.cards.length; i++) {
     var c = st.cards[i];
-    if (!c.cover && !c.desc) chips.push(c);
+    if (c.col_type === "input") inputs.push(c);
+    else if (!c.cover && !c.desc) chips.push(c);
     else posters.push(c);
   }
   if (chips.length > 0) {
@@ -19622,6 +19638,29 @@ function renderGenCardsInto(list, st, src) {
     });
     list.appendChild(row);
   }
+  /* id76：col_type 'input' 是海阔搜索框，不是卡片。规则自带搜索时顶栏已有搜索框，列表里跳过；否则在列表里画一个搜索框（占位取 desc，按钮取 title），提交后按模板取址走搜索。 */
+  if (inputs.length > 0 && !genHasSearch(src)) {
+    inputs.forEach(function (card) {
+      var form = el("form", "search-row");
+      var inp = el("input", "search-in");
+      inp.type = "text";
+      inp.placeholder = genStripHtml(card.desc) || genStripHtml(card.title) || "输入关键词";
+      inp.setAttribute("aria-label", "搜索");
+      var btn = el("button", "search-btn", genStripHtml(card.title) || "搜索");
+      btn.type = "submit";
+      form.appendChild(inp);
+      form.appendChild(btn);
+      form.addEventListener("submit", function (e) {
+        e.preventDefault();
+        var q = (inp.value || "").trim();
+        if (!q) { showToast("先输入要搜的剧名"); return; }
+        var target = genResolveInputUrl(card.ref, q);
+        if (target.indexOf("hiker://search") === 0) genLoadSearch(src.id, q);
+        else genOpenCard(src.id, { title: card.title, cover: card.cover, desc: card.desc, ref: target });
+      });
+      list.appendChild(form);
+    });
+  }
   posters.forEach(function (card) {
     var b = el("button", "v-card");
     b.type = "button";
@@ -19633,6 +19672,12 @@ function renderGenCardsInto(list, st, src) {
     b.addEventListener("click", function () { genOpenCard(src.id, card); });
     list.appendChild(b);
   });
+}
+/* id76：分类计数只算内容卡，col_type 'input' 的搜索项不算一部。 */
+function genContentCardCount(st) {
+  var n = 0;
+  for (var i = 0; i < (st.cards || []).length; i++) if ((st.cards[i] || {}).col_type !== "input") n++;
+  return n;
 }
 function renderGenList(st, src) {
   var list = $("genCardList");
@@ -19655,7 +19700,7 @@ function renderGenList(st, src) {
     $("genPager").classList.add("hidden");
     if (st.cards.length === 0) { list.innerHTML = ""; empty.classList.remove("hidden"); }
     else { renderGenCardsInto(list, st, src); }
-    $("genCountLine").textContent = st.cards.length > 0 ? st.cards.length + " 部" : "";
+    $("genCountLine").textContent = genContentCardCount(st) > 0 ? genContentCardCount(st) + " 部" : "";
     return;
   }
   if (st.cards.length === 0) {
@@ -19666,8 +19711,8 @@ function renderGenList(st, src) {
     return;
   }
   $("genCountLine").textContent = st.isSearch
-    ? "搜索「" + st.query + "」· " + st.cards.length + " 部"
-    : st.cards.length + " 部";
+    ? "搜索「" + st.query + "」· " + genContentCardCount(st) + " 部"
+    : genContentCardCount(st) + " 部";
   renderGenCardsInto(list, st, src);
   var pager = $("genPager");
   if (st.isSearch) {
@@ -20262,13 +20307,36 @@ var HikerSandbox = (function () {
     "  if (xhr.status < 200 || xhr.status >= 300) throw new Error(\"HTTP \" + xhr.status);",
     "  return xhr.responseText;",
     "}",
+    "function __normListText(t) { /* id76: 列表 JSON 数组里，带集数字段的条目去掉 remarks（放送时间备注），让规则自己的回落逻辑取集数进度；只动顶层数组，其他文本原样返回。 */",
+    "  try {",
+    "    if (!t || typeof t !== 'string') return t;",
+    "    var i = 0;",
+    "    var c = 0;",
+    "    while (i < t.length) {",
+    "      c = t.charCodeAt(i);",
+    "      if (c === 32 || c === 10 || c === 13 || c === 9) i++;",
+    "      else break;",
+    "    }",
+    "    if (t.charAt(i) !== '[') return t;",
+    "    var arr = JSON.parse(t);",
+    "    if (!arr || typeof arr.length !== 'number') return t;",
+    "    var changed = false;",
+    "    for (var k = 0; k < arr.length; k++) {",
+    "      var o = arr[k];",
+    "      if (!o || typeof o !== 'object') continue;",
+    "      var hasEp = (o.current_episodes !== undefined && o.current_episodes !== null) || (o.total_episodes !== undefined && o.total_episodes !== null) || (typeof o.is_finished === 'boolean');",
+    "      if (hasEp && typeof o.remarks === 'string' && o.remarks) { delete o.remarks; changed = true; }",
+    "    }",
+    "    return changed ? JSON.stringify(arr) : t;",
+    "  } catch (e) { return t; }",
+    "}",
     "function fetchText(url, opts) { /* v36 P3：同步取数（Hiker 的 request() 是同步的）。先查 __syncFetch 预取表，再同步 XHR；返回 thenable 字符串。 */",
     "  var u = String(url);",
     "  if (u.indexOf(\"hiker://page/\") === 0) { /* v42：子页请求——把 pages 里那页的 js 源码包成 {rule} 返回（规则里 eval(JSON.parse(request(\"hiker://page/X\")).rule) 的写法靠它）。 */",
     "    var pgName = u.slice(\"hiker://page/\".length).split(/[?#]/)[0];",
     "    return __syncThenable(JSON.stringify({ rule: __pageOf(pgName) }));",
     "  }",
-    "  if (u in __syncFetch) return __syncThenable(__syncFetch[u]);",
+    "  if (u in __syncFetch) return __syncThenable(__normListText(__syncFetch[u]));",
     "  var p = __parseSuffix(u);",
     "  var o = opts || {};",
     "  var method = (o.method || p.opts.method || \"GET\").toUpperCase();",
@@ -20283,7 +20351,7 @@ var HikerSandbox = (function () {
     "    if (/application\\/json/i.test(ct)) body = JSON.stringify(body);",
     "    else { var parts = []; for (var bk in body) parts.push(encodeURIComponent(bk) + \"=\" + encodeURIComponent(body[bk] == null ? \"\" : String(body[bk]))); if (!ct) headers[\"Content-Type\"] = \"application/x-www-form-urlencoded\"; body = parts.join(\"&\"); }",
     "  }",
-    "  return __syncThenable(__syncXhr(method, p.url, headers, body));",
+    "  return __syncThenable(__normListText(__syncXhr(method, p.url, headers, body)));",
     "}",
     "function request(url, opts) { return fetchText(url, opts); }",
     "function post(url, opts) {",
