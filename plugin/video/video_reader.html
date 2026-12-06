@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 106;
+var PLUGIN_VERSION = 107;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14991,8 +14991,13 @@ H264WasmPlayer.prototype.displayTick = function () {
   if (clearedTarget && frame && this._pendingAudioSeek != null) {
     this._releaseAudioSeek(framePts);
     audioReleasedThisTick = true;
-  } else if (this._pendingAudioSeek != null && performance.now() - this._pendingAudioSeekAt > 3000) {
-    this._releaseAudioSeek(this.clock());
+  } else if (this._pendingAudioSeek != null && performance.now() - this._pendingAudioSeekAt > 8000) {
+    /* id80：兜底释放到快进目标点，不再释放到性能时钟——目标帧未显示时性能时钟
+       已跑出目标 3 秒，音频一放就领先视频且再无对齐（沙箱实测音画差 6.4→7.6 秒）；
+       放到目标点则音频与视频锚在同一媒体点，_releaseAudioSeek 按缓冲夹取。
+       兜底时限 3 秒→8 秒：目标帧正常解码显示沙箱实测约 6 秒，3 秒兜底在正常
+       慢解码时也会误触发；8 秒仍防永久静音（目标帧永不显示时才放音频）。 */
+    this._releaseAudioSeek(this._seekTargetPts != null ? this._seekTargetPts : this.clock());
     audioReleasedThisTick = true;
   }
   /* v73：缓冲态——在播、首帧已出、整集未贴完、且已贴的 AU 全喂完、帧队列已空，即播到缺口等分片：
@@ -16730,8 +16735,9 @@ HevcFallbackPlayer.prototype.displayTick = function () {
      该帧 pts 再续播；3 秒仍未显示则兜底对到当前时钟（防永久静音）。 */
   if (clearedTarget && frame && this._pendingAudioSeek != null) {
     this._releaseAudioSeek(framePts);
-  } else if (this._pendingAudioSeek != null && performance.now() - this._pendingAudioSeekAt > 3000) {
-    this._releaseAudioSeek(this.clock());
+  } else if (this._pendingAudioSeek != null && performance.now() - this._pendingAudioSeekAt > 8000) {
+    /* id80：兜底释放到快进目标点，不再释放到性能时钟；时限 3 秒→8 秒（同 H264WasmPlayer 那处）。 */
+    this._releaseAudioSeek(this._seekTargetPts != null ? this._seekTargetPts : this.clock());
   }
   if (this.events.onTime) this.events.onTime(t, this.durationSec);
   /* v14：流式下 feedIndex 追上 samples.length 只是“已下部分播完了”；
