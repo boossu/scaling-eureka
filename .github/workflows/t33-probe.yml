@@ -1,0 +1,69 @@
+name: t33-probe
+
+# Probe whether the GitHub Actions runner exit can fetch t33 (case id 56 / id 83).
+# t33 is 451-blocked at the sandbox exit (id 45) and at the local Go proxy;
+# this workflow tests the Actions exit (Azure IPs) and reports the real
+# HTTP status codes for the playlist and for segments 1, 2, 6, 7, 8
+# (the phone stalls after segment 6 of 501).
+# Trigger: manual only (Actions tab -> Run workflow, or `gh workflow run`).
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 't33 playlist URL to probe'
+        required: false
+        default: 'https://t33.cdn2020.com/video/m3u8/2021/04/08/ac0922a9/index.m3u8'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe t33 playlist and segments
+        run: |
+          URL="${{ github.event.inputs.url }}"
+          echo "URL=$URL"
+          UA="Mozilla/5.0 (Linux; Android 15; V2338A) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
+          code=$(curl -sS -D headers.txt -o playlist.m3u8 -w "%{http_code}" -A "$UA" --max-time 30 "$URL" || echo "CURL_FAIL")
+          echo "playlist_status=$code"
+          echo "--- response headers ---"
+          cat headers.txt || true
+          echo "--- playlist file ---"
+          ls -l playlist.m3u8 || true
+          head -c 2000 playlist.m3u8 || true
+          echo
+          if [ "$code" = "200" ]; then
+            echo "--- playlist structure ---"
+            grep -c -v '^#' playlist.m3u8 || true
+            grep -m1 'EXT-X-TARGETDURATION' playlist.m3u8 || true
+            grep -m1 'EXT-X-VERSION' playlist.m3u8 || true
+            grep -m1 'EXT-X-ENDLIST' playlist.m3u8 || true
+            grep -m1 'EXT-X-KEY' playlist.m3u8 || true
+            echo "--- segment probes (1,2,6,7,8 by order) ---"
+            mapfile -t segs < <(grep -v '^#' playlist.m3u8 | tr -d '\r' | grep -v '^$')
+            echo "segment_count=${#segs[@]}"
+            base=$(dirname "$URL")
+            for idx in 0 1 5 6 7; do
+              n=$((idx + 1))
+              seg="${segs[$idx]}"
+              if [ -z "$seg" ]; then echo "seg$n: MISSING"; continue; fi
+              if [ "${seg#http}" != "$seg" ]; then segurl="$seg"; else segurl="$base/$seg"; fi
+              echo "seg$n url=$segurl"
+              segcode=$(curl -sS -D "seg${n}.headers" -o "seg${n}.ts" -w "%{http_code}" -A "$UA" --max-time 30 -r 0-1023 "$segurl" || echo "CURL_FAIL")
+              echo "seg$n status=$segcode size=$(stat -c%s "seg${n}.ts" 2>/dev/null || echo 0)"
+              grep -i -m1 'content-type\|content-length\|content-range' "seg${n}.headers" || true
+            done
+          fi
+      - name: Upload probe output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: t33-probe-output
+          path: |
+            playlist.m3u8
+            headers.txt
+            seg*.ts
+            seg*.headers
+          if-no-files-found: warn
