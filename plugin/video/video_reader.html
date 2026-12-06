@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 103;
+var PLUGIN_VERSION = 104;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14787,7 +14787,10 @@ H264WasmPlayer.prototype._appendSegmentStreaming = function (idx, dm) {
       this.pushAudioMediaStreaming(tailMedia);
     }
   }
-  if (!this._seekReload && typeof genDiagSet === "function") {
+  /* id79：跳段重载也要写「边播边取」——重载仍是同一套流式取流（4 路并发、贴一个取一个），
+     禁写只会让第 ⑦ 步剩下来自 genDiagProgress 的「取流中」，快进后诊断恒错。只放开这处
+     进行中写；全部贴完的 ok 写仍守 !seekReload（不重写八步诊断结论）。 */
+  if (typeof genDiagSet === "function") {
     genDiagSet("fetchAll", "run", "边播边取 · " + this._appendedSegs + " / " + this.segmentsTotal + " 分片 · " + (this.bytesLoaded / 1048576).toFixed(1) + " MB");
   }
 };
@@ -24987,7 +24990,10 @@ function genDiagProgress(loaded, total) {
   var now = Date.now();
   if (now - genDiagLastProgAt < 250 && loaded !== total) return;
   genDiagLastProgAt = now;
-  genDiagSet("fetchAll", "run", "取流中 " + genDiagFmtMB(loaded) + (total > 0 ? " / " + genDiagFmtMB(total) + "（" + Math.round(loaded / total * 100) + "%）" : ""));
+  /* id79：流式已开始贴片后，第 ⑦ 步归贴片方（「边播边取」）写——onLoadProgress 每分片都到、
+     比贴片先写一步，取流慢/乱序时「取流中」总在最后、诊断恒显「取流中」。未贴片（首分片
+     未到）时仍由这里写「取流中」；MP4/原生路 _appendedSegs 恒为 0，不受影响。 */
+  if (!(typeof player !== "undefined" && player.h264 && player.h264._appendedSegs > 0)) genDiagSet("fetchAll", "run", "取流中 " + genDiagFmtMB(loaded) + (total > 0 ? " / " + genDiagFmtMB(total) + "（" + Math.round(loaded / total * 100) + "%）" : ""));
 }
 /* v70：第 ⑧ 步播放判定（画面·声音）——首帧出即画面正常，声音状态随后补；原生路首个 playing 事件即画面+声音都正常。 */
 function genDiagUpdatePlay() {
