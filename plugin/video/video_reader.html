@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 105;
+var PLUGIN_VERSION = 106;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14643,7 +14643,7 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
     };
     var nextIdx = startSeg;
     var workers = [];
-    for (var w = 0; w < 16; w++) {
+    for (var w = 0; w < 4; w++) {
       workers.push((async function () {
         while (nextIdx < total) {
           var idx = nextIdx++;
