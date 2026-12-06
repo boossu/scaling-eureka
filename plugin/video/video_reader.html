@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 108;
+var PLUGIN_VERSION = 109;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -14683,7 +14683,22 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
         }
         bytes = await self.decryptSegment(bytes, keyBytes, seg.iv);
       }
+      /* id83（用户长期规矩）：分片喂给解封装之前必须校验是真 TS——以 0x47 同步头开头
+         （且长度不小于一个 TS 包 188 字节）。504 报错页（3809 字节 HTML、无 0x47 头）
+         或任何非 TS 内容一律按取流失败处理：抛错走 fetchWithRetry 的重试线程重取，
+         绝不喂给解封装（解封装扫不到有效包、返回空结果占位，⑥ 恒显“分片解封装中…”、
+         ⑦ 卡在固定数）。fetchBytes 的 res.ok 只拦 HTTP 状态，拦不住 200 壳里的报错页
+         与桥回落的状态未知（status 0）——这道校验是最后一道门，放在解封装之前。 */
+      if (!bytes || bytes.length < 188 || bytes[0] !== 0x47) {
+        throw new Error("分片内容不是 TS（可能为报错页），重取");
+      }
       var dm = H264Mod.demuxTs(bytes);
+      /* id83：解封装出空结果（无视频也无音频）同样按取流失败处理——真 TS 分片必有
+         视频或音频 PES；空结果说明内容不是有效分片。抛错走重试线程重取，不把空结果
+         存进 _segResults（空结果占位会让贴片指针空转、画面断在缺口处）。 */
+      if (!dm || dm.error || (!dm.aus.length && !dm.audio.length)) {
+        throw new Error("分片解封装为空（无有效音视频），重取");
+      }
       dm._bytes = bytes.length;
       return dm;
     };
@@ -14702,17 +14717,15 @@ H264WasmPlayer.prototype.load = async function (m3u8Url, opts) {
         } catch (e) {
           if (seq !== self.loadSeq || self.destroyed) return;
           attempts++;
-          /* 起播前分片就取不到：重试 6 次还不行即致命（load 抛错走现有错误路，界面显示失败）。
-             起播后：后台一直重试（退避上限 10 秒），播到缺口时显示“正在加载…”，取到即续播。
-             v77：v76 在这里加了 && !self._seekReload，把跳段重载的致命路径关掉了——目标分片
-             持续取不到时无限重试，readyPromise 永不决出，播放器永久卡“正在加载…”（案卷 id 21）。
-             拿掉它：起播前（首播与跳段重载同款）6 次失败即报错；起播后仍无限重试。 */
-          if (attempts >= 6 && !self._started) {
-            self._fetchError = { idx: idx, msg: (e instanceof Error ? e.message : String(e)) };
-            if (!seekReload && typeof genDiagSet === "function") genDiagSet("fetchAll", "fail", "第 " + (idx + 1) + " 个分片取流失败（已重试 6 次）");
-            diagReported = true;
-            if (self._readyReject) { var rj = self._readyReject; self._readyResolve = null; self._readyReject = null; rj(e); }
-            return;
+          /* id83（用户令）：分片不跳过、不致命——留一个 worker 线程在这里一直重试，
+             直到取到为止（t33 源站时好时坏，0009 前四次 504、第五次 200 取到；卡点会变，
+             之前 6/501、v108 上 1/501）。旧的“起播前 6 次失败即致命”已拿掉：波动源站上
+             6 次未必够，致命只会让用户手动重播；一直重试才是“重试线程”。
+             v77/id21 的教训（起播前无限重试=永久“正在加载…”）的解法不是致命，而是让重试
+             看得见：只有卡住贴片指针的那个分片才写诊断（⑦ 显“第 N 个分片重取第 M 次…”），
+             每 3 次失败写一次；取到即续播，⑦ 回到“边播边取”。 */
+          if (!seekReload && typeof genDiagSet === "function" && idx === self._appendIdx && attempts % 3 === 1) {
+            genDiagSet("fetchAll", "run", "第 " + (idx + 1) + " 个分片重取第 " + attempts + " 次…");
           }
           await hevcSleep(Math.min(delay, 10000));
           delay *= 2;
