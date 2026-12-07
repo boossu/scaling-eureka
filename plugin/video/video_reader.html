@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 109;
+var PLUGIN_VERSION = 110;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -19124,7 +19124,10 @@ function genNormCard(o) {
   var desc = "";
   if (typeof o.desc === "string" && o.desc) desc = o.desc;
   else if (typeof o.content === "string" && o.content) desc = o.content;
-  return { title: title, cover: cover, desc: desc, ref: url, col_type: (typeof o.col_type === "string" ? o.col_type : "") };
+  /* id84：保留 extra（如规则给卡挂的 id，供 updateItem 定位；不参与渲染，只作键）。 */
+  var nc = { title: title, cover: cover, desc: desc, ref: url, col_type: (typeof o.col_type === "string" ? o.col_type : "") };
+  if (o.extra && typeof o.extra === "object") nc.extra = o.extra;
+  return nc;
 }
 function genNormEp(o, i) {
   if (!o || typeof o !== "object") return null;
@@ -19494,6 +19497,77 @@ function genHasSearch(src) {
   var raw = (src && src.def && src.def.raw) || {};
   return typeof raw.search_url === "string" && raw.search_url.trim() && typeof raw.searchFind === "string" && raw.searchFind.trim();
 }
+/* id84：Worker 的 updateItem(id, {desc/img}) 落到主线程——改 st.cards 里 extra.id
+   相同的卡，并改已渲染的卡片（desc 文字、封面图）。找不到卡时静默（卡可能已被切走），
+   不抛错、不挡主路。通用：任何规则用 updateItem 都走这里。 */
+function genApplyUpdateItem(m) {
+  var id = String((m && m.id) || "");
+  var fields = (m && m.fields) || {};
+  if (!id || /"/.test(id)) return;
+  for (var sid in genStates) {
+    var st = genStates[sid];
+    if (!st || !st.cards) continue;
+    for (var i = 0; i < st.cards.length; i++) {
+      var c = st.cards[i];
+      if (c && c.extra && String(c.extra.id || "") === id) {
+        if (typeof fields.desc === "string") c.desc = fields.desc;
+        if (typeof fields.img === "string") c.cover = fields.img;
+      }
+    }
+  }
+  var btn = null;
+  try { btn = document.querySelector('button.v-card[data-item-id="' + id + '"]'); } catch (e) { btn = null; }
+  if (!btn) return;
+  if (typeof fields.desc === "string") {
+    var d = btn.querySelector(".v-desc");
+    if (d) d.textContent = genStripHtml(fields.desc);
+    else {
+      var meta = btn.querySelector(".v-meta");
+      if (meta) meta.appendChild(el("span", "v-desc", genStripHtml(fields.desc)));
+    }
+  }
+  if (typeof fields.img === "string") {
+    var img = btn.querySelector("img.cover-img");
+    if (img) img.src = fields.img;
+  }
+}
+/* id84：浏览页 lazyRule 返回播址时的通用处理（直播规则点频道即播；分类切换钮返回
+   hiker://empty，不进这里）。返回 true 表示已处理（已播/已开页），false 表示不是播址。
+   三种形：① JSON {urls:[...], names:[...]}（规则取流成功）→ 取首条直链播；
+   ② 直链（mp4/m3u8）→ 直接播；③ video://<官方页>（规则的取流兜底，Worker 内
+   WebSocket 换 node 走不了时返回）→ 在浏览器打开官方页播放（插件播放器无页面嗅探，
+   官方页是 SPA 壳、HTML 里无流地址，嗅不到；开官方页是唯一能播的路）。 */
+function genPlayLazyResult(src, card, value) {
+  var v = String(value || "");
+  var url = "";
+  try {
+    var j = JSON.parse(v);
+    if (j && Array.isArray(j.urls)) {
+      for (var i = 0; i < j.urls.length; i++) {
+        var u = String(j.urls[i] || "");
+        if (genIsDirectUrl(u)) { url = u; break; }
+      }
+    }
+  } catch (e) {}
+  if (!url && genIsDirectUrl(v)) url = v;
+  if (url) {
+    url = url.replace(/#isMusic=true#$/, "").replace(/#isVideo=true#$/, "");
+    currentDetail = { title: card.title, cover: card.cover, intro: card.desc,
+      episodes: [{ url: url, title: card.title, num: 1, name: card.title }],
+      generic: true, genSrc: src.id, genRef: card.ref };
+    playEpisode(0);
+    return true;
+  }
+  if (v.indexOf("video://") === 0) {
+    var inner = v.slice("video://".length);
+    if (/^https?:\/\//.test(inner)) {
+      try { window.open(inner, "_blank"); } catch (e) {}
+      showToast("已在浏览器打开官方页面播放");
+      return true;
+    }
+  }
+  return false;
+}
 function genOpenCard(srcId, card) {
   /* v40 (QQ模式)：点卡手势里先解锁回落音频元素（同 hgOpenDetail）。 */
   unlockFallbackAudioInGesture();
@@ -19509,7 +19583,10 @@ function genOpenCard(srcId, card) {
       if (!lcap || !lcap.src) { showToast("该卡的 lazyRule() 取数找不到了，请重新加载列表再点"); return; }
       genEnsurePreRule(src).then(function () {
         return genRunLazy(st, lcap, marker.base);
-      }).then(function () {
+      }).then(function (value) {
+        /* id84：浏览页 lazyRule 返回播址（直播规则的频道卡，点卡即取流）→ 直接播/开官方页；
+           返回空或 hiker://empty 时走原有 refresh 行为（分类切换钮）。 */
+        if (typeof value === "string" && value.trim() && genPlayLazyResult(src, card, value.trim())) return;
         if (HikerSandbox.lastRefresh()) genLoadCategory(srcId, st.nav || (st.cats[0] && st.cats[0].k) || "", st.page || 1, false);
       }).catch(function (e) {
         showToast("打开失败（" + src.title + "）：" + (e instanceof Error ? e.message : String(e)));
@@ -19770,6 +19847,8 @@ function renderGenCardsInto(list, st, src) {
   posters.forEach(function (card) {
     var b = el("button", "v-card");
     b.type = "button";
+    /* id84：updateItem 定位用（extra.id 是规则给卡挂的键，如 gd_ch_43）。 */
+    if (card.extra && card.extra.id) { try { b.setAttribute("data-item-id", String(card.extra.id)); } catch (e) {} }
     b.appendChild(coverEl(card.cover, genStripHtml(card.title), "v-cover"));
     var meta = el("span", "v-meta");
     meta.appendChild(el("span", "v-title", genStripHtml(card.title)));
@@ -20270,10 +20349,17 @@ function __v36PackagesShim() {
     for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i) & 0xff;
     return out;
   }
-  function JString(a, enc) {
+  function JString(a, enc, len, charset) {
+    /* id84：4 参形式 new String(bytes, offset, length, charset)（规则 wsNode 用它把收到的帧解成 UTF-8 串）。 */
     if (typeof a === "string") { this._s = a; this._bytes = null; }
+    else if (typeof enc === "number") {
+      var arr = a, off = enc, n = (typeof len === "number" ? len : arr.length - off);
+      var sl = new Array(Math.max(0, n));
+      for (var i = 0; i < sl.length; i++) sl[i] = arr[off + i] & 0xff;
+      this._bytes = sl; this._s = null;
+    }
     else { this._bytes = a; this._s = null; }
-    this._enc = enc || "UTF-8";
+    this._enc = charset || enc || "UTF-8";
   }
   JString.prototype.getBytes = function () {
     if (this._bytes) return this._bytes;
@@ -20281,7 +20367,12 @@ function __v36PackagesShim() {
   };
   JString.prototype.toString = function () {
     if (this._s !== null && this._s !== undefined) return this._s;
-    return new TextDecoder("utf-8").decode(this._bytes);
+    /* id84：_bytes 可能是普通数组（reflect.Array.newInstance 的产物），先转 Uint8Array 再解码。 */
+    var b = this._bytes;
+    if (b instanceof Uint8Array) return new TextDecoder("utf-8").decode(b);
+    var u8 = new Uint8Array(b.length);
+    for (var i = 0; i < b.length; i++) u8[i] = b[i] & 0xff;
+    return new TextDecoder("utf-8").decode(u8);
   };
   function SecretKeySpec(bytes) { this._bytes = bytes; }
   function GCMParameterSpec(tagBits, iv) { this._tagBits = tagBits; this._iv = iv; }
@@ -20317,19 +20408,413 @@ function __v36PackagesShim() {
       return out;
     },
   };
+  /* id84：通用 Java 桥扩展（规则的 Packages.java.* 在浏览器 Worker 里没有）。
+     三类：① 真能跑的——java.net.URL（同步 XHR 版，只实现规则用到的 OPTIONS/GET 预检面；
+     getInputStream 不提供，截图取段路用不到它）；java.lang.reflect.Array（newInstance
+     即 JS 数组）与 Byte.TYPE（占位标记）；javax.net.ssl.SSLSocketFactory（id85：
+     createSocket 返回仿真套接字，字节流经同步 XHR 走中继 /wssock 回放；未配中继时仍
+     抛错、规则走 video:// 兜底）。② 安全降级——java.io.File / FileOutputStream（路径级
+     存根，listFiles 回空、mkdirs 回真）；android MediaMetadataRetriever（取帧回 null，
+     截图分支即回空）与 Bitmap（占位）。凡是“增强功能”（截图）都只降级不挡主路；凡是
+     “主路”（签名取数）都不走这里。 */
+  function JUrl(url) { this._url = String(url); }
+  JUrl.prototype.openConnection = function () {
+    var u = this._url, method = "GET", hdrs = {};
+    return {
+      setRequestMethod: function (m) { method = String(m || "GET"); },
+      setConnectTimeout: function () {},
+      setReadTimeout: function () {},
+      setRequestProperty: function (k, v) { hdrs[String(k)] = String(v); },
+      getResponseCode: function () {
+        /* id86：OPTIONS 预检改走中继——浏览器禁 User-Agent/Origin/Referer/
+           Access-Control-Request-*（forbidden header），XHR 发出的预检只有浏览器
+           UA + 空 Referer，服务器不认、返回假 token；中继在服务端发带全头的
+           OPTIONS 到同一 URL，服务器才给真 token。中继不可达时回 -1，规则走
+           原 fetch 兜底，与 id85 行为一致。 */
+        if (String(method).toUpperCase() === "OPTIONS" && typeof __id85WsRelayUrl === "string" && __id85WsRelayUrl) {
+          try {
+            var _pf = JSON.parse(__syncXhr("POST", __id85WsRelayUrl + "/preflight", { "Content-Type": "application/json" }, JSON.stringify({ url: u, headers: hdrs })));
+            if (typeof _pf.status === "number") return _pf.status;
+            return -1;
+          } catch (e) { return -1; }
+        }
+        var xhr = new XMLHttpRequest();
+        try { xhr.open(method, u, false); } catch (e) { return -1; }
+        xhr.timeout = 25000;
+        for (var k in hdrs) { try { xhr.setRequestHeader(k, hdrs[k]); } catch (e) {} }
+        try { xhr.send(null); } catch (e) { return -1; }
+        return xhr.status || 0;
+      },
+      getInputStream: function () { throw new Error("Worker 无同步字节流（截图取段不走这条路）"); },
+      disconnect: function () {}
+    };
+  };
+  function JFile(path) { this._path = String(path == null ? "" : path); }
+  JFile.prototype.mkdirs = function () { return true; };
+  JFile.prototype.listFiles = function () { return []; };
+  JFile.prototype.getName = function () { var p = this._path.replace(/\/$/, ""); return p.slice(p.lastIndexOf("/") + 1); };
+  JFile.prototype.delete = function () { return true; };
+  JFile.prototype.exists = function () { return false; };
+  JFile.prototype.getPath = function () { return this._path; };
+  JFile.prototype.toString = function () { return this._path; };
+  function JFileOutputStream(path) { this._path = String(path == null ? "" : path); }
+  JFileOutputStream.prototype.write = function () {};
+  JFileOutputStream.prototype.flush = function () {};
+  JFileOutputStream.prototype.close = function () {};
+  /* id85：字节级 base64（套接字仿真与中继之间传字节用；自包含，不依赖 Worker 的
+     base64Encode/Decode——那两个是字符串编解码，字节数组不能直接用）。 */
+  function __id85B64encode(arr) {
+    var table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var out = "", i;
+    for (i = 0; i < arr.length; i += 3) {
+      var b0 = arr[i] & 0xff, b1 = (i + 1 < arr.length) ? (arr[i + 1] & 0xff) : 0, b2 = (i + 2 < arr.length) ? (arr[i + 2] & 0xff) : 0;
+      out += table[b0 >> 2];
+      out += table[((b0 & 3) << 4) | (b1 >> 4)];
+      out += (i + 1 < arr.length) ? table[((b1 & 15) << 2) | (b2 >> 6)] : "=";
+      out += (i + 2 < arr.length) ? table[b2 & 63] : "=";
+    }
+    return out;
+  }
+  function __id85B64decode(s) {
+    var table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var clean = "", i, c;
+    s = String(s == null ? "" : s);
+    for (i = 0; i < s.length; i++) { c = s.charAt(i); if (table.indexOf(c) >= 0 || c === "=") clean += c; }
+    var out = [];
+    for (i = 0; i + 3 < clean.length; i += 4) {
+      var v0 = table.indexOf(clean.charAt(i)), v1 = table.indexOf(clean.charAt(i + 1));
+      var v2 = clean.charAt(i + 2) === "=" ? 0 : table.indexOf(clean.charAt(i + 2));
+      var v3 = clean.charAt(i + 3) === "=" ? 0 : table.indexOf(clean.charAt(i + 3));
+      out.push((v0 << 2) | (v1 >> 4));
+      if (clean.charAt(i + 2) !== "=") out.push(((v1 & 15) << 4) | (v2 >> 2));
+      if (clean.charAt(i + 3) !== "=") out.push(((v2 & 3) << 6) | v3);
+    }
+    return out;
+  }
+  /* id85：SSLSocket 仿真（规则的 wsNode 用 Java 同步套接字读写 WebSocket 帧；Worker
+     里没有 socket，字节流走中继 /wssock 回放）。写字节先进缓冲；读字节时把缓冲的写字
+     节 + 会话号经同步 XHR POST 给中继，中继在真实 TLS 连接上重放、把读到的字节返回；
+     仿真套接字把返回字节存进读缓冲，read() 再逐字节/按段取出。未配中继（Worker 里
+     __id85WsRelayUrl 为空）时 createSocket 仍抛错，规则走自带 catch 回空、再走
+     video:// 兜底，与 id84 行为一致。 */
+  function __id85WsSocket(host, port) {
+    this._host = String(host); this._port = +port;
+    this._session = null; this._out = []; this._in = []; this._inPos = 0; this._closed = false;
+  }
+  __id85WsSocket.prototype._relayCall = function (bytesToSend) {
+    var payload = { host: this._host, port: this._port, bytes: __id85B64encode(bytesToSend), read_timeout_ms: 5000, idle_ms: 500 };
+    if (this._session) payload.session = this._session;
+    var txt = __syncXhr("POST", __id85WsRelayUrl + "/wssock", { "Content-Type": "application/json" }, JSON.stringify(payload));
+    var j = JSON.parse(txt);
+    if (j.session) this._session = j.session;
+    var arr = __id85B64decode(j.bytes || "");
+    for (var i = 0; i < arr.length; i++) this._in.push(arr[i]);
+    if (j.closed) this._closed = true;
+    return arr.length;
+  };
+  __id85WsSocket.prototype._fill = function () {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      var out = this._out; this._out = [];
+      var n = this._relayCall(out);
+      if (n > 0 || this._closed) return n > 0;
+    }
+    return false;
+  };
+  __id85WsSocket.prototype.getOutputStream = function () {
+    var self = this;
+    return {
+      write: function (b, off, len) {
+        if (typeof b === "number") { self._out.push(b & 0xff); return; }
+        var o = (typeof off === "number" ? off : 0);
+        var n = (typeof len === "number" ? len : b.length - o);
+        for (var i = 0; i < n; i++) self._out.push(b[o + i] & 0xff);
+      },
+      flush: function () {},
+      close: function () {}
+    };
+  };
+  __id85WsSocket.prototype.getInputStream = function () {
+    var self = this;
+    return {
+      read: function (buf, off, len) {
+        if (buf === undefined) {
+          if (self._inPos >= self._in.length) { if (!self._fill()) return -1; if (self._inPos >= self._in.length) return -1; }
+          return self._in[self._inPos++] & 0xff;
+        }
+        var o = (typeof off === "number" ? off : 0);
+        var n = (typeof len === "number" ? len : buf.length - o);
+        if (self._inPos >= self._in.length) { if (!self._fill()) return -1; if (self._inPos >= self._in.length) return -1; }
+        var cnt = 0;
+        while (cnt < n && self._inPos < self._in.length) { buf[o + cnt] = self._in[self._inPos++] & 0xff; cnt++; }
+        return cnt;
+      },
+      close: function () {}
+    };
+  };
+  __id85WsSocket.prototype.setSoTimeout = function () {};
+  __id85WsSocket.prototype.close = function () { this._closed = true; };
+  function JSSLSocketFactory() {}
+  JSSLSocketFactory.getDefault = function () {
+    return {
+      createSocket: function (a, b, c, d) {
+        var host, port;
+        if (typeof a === "string") { host = a; port = b; }
+        else { host = b; port = c; } /* createSocket(socket, host, port, autoClose) */
+        if (typeof __id85WsRelayUrl !== "string" || !__id85WsRelayUrl) {
+          throw new Error("Worker 无同步 socket（未配中继，WebSocket 换 node 走不了，规则走 video:// 兜底）");
+        }
+        return new __id85WsSocket(host, port);
+      }
+    };
+  };
+  function JMediaMetadataRetriever() {}
+  JMediaMetadataRetriever.prototype.setDataSource = function () {};
+  JMediaMetadataRetriever.prototype.getFrameAtTime = function () { return null; };
+  JMediaMetadataRetriever.prototype.release = function () {};
+  JMediaMetadataRetriever.OPTION_CLOSEST_SYNC = 2;
+  var JBitmap = {
+    createScaledBitmap: function () { return null; },
+    CompressFormat: { JPEG: "JPEG", PNG: "PNG" }
+  };
   return {
-    android: { util: { Base64: { decode: function (s) { return b64decode(s); } } } },
+    android: {
+      util: { Base64: { decode: function (s) { return b64decode(s); } } },
+      media: { MediaMetadataRetriever: JMediaMetadataRetriever },
+      graphics: { Bitmap: JBitmap }
+    },
     java: {
       util: { Arrays: Arrays },
-      lang: { String: JString },
+      lang: {
+        String: JString,
+        Byte: { TYPE: "byte" },
+        reflect: { Array: { newInstance: function (type, len) { return new Array(len); } } }
+      },
+      net: { URL: JUrl },
+      io: { File: JFile, FileOutputStream: JFileOutputStream }
     },
     javax: {
       crypto: {
         Cipher: Cipher,
         spec: { SecretKeySpec: SecretKeySpec, GCMParameterSpec: GCMParameterSpec },
       },
+      net: {
+        ssl: { SSLSocketFactory: JSSLSocketFactory }
+      }
     },
   };
+}
+
+// __id84CryptoJSLib — CryptoJS 最小子集（纯 JS 同步，Worker 内用）。
+// 只含规则用到的面：HmacSHA256 / SHA256 / enc.Base64 / enc.Hex / enc.Utf8。
+// 按 FIPS 180-4（SHA-256）与 RFC 2104（HMAC）从头写，与 v36 的 AES-GCM 垫片同款做法；
+// 不依赖 WebCrypto（异步，规则同步调不了）。自包含：不引用函数外的任何变量。
+function __id84CryptoJSLib() {
+  function WordArray(words, sigBytes) {
+    this.words = words || [];
+    this.sigBytes = (sigBytes === undefined) ? (this.words.length * 4) : sigBytes;
+  }
+  WordArray.prototype.toString = function (encoder) {
+    return (encoder || Hex).stringify(this);
+  };
+  WordArray.prototype.clone = function () {
+    return new WordArray(this.words.slice(0), this.sigBytes);
+  };
+  WordArray.prototype.concat = function (other) {
+    var that = this.clone();
+    var oWords = other.words, oBytes = other.sigBytes;
+    var tBytes = that.sigBytes;
+    for (var i = 0; i < oBytes; i++) {
+      var b = (oWords[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff;
+      var j = tBytes + i;
+      that.words[j >>> 2] = ((that.words[j >>> 2] || 0) & ~(0xff << (24 - (j % 4) * 8))) | (b << (24 - (j % 4) * 8));
+    }
+    that.sigBytes = tBytes + oBytes;
+    return that;
+  };
+  var Hex = {
+    stringify: function (wa) {
+      var hex = "0123456789abcdef", out = "";
+      for (var i = 0; i < wa.sigBytes; i++) {
+        var b = (wa.words[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff;
+        out += hex.charAt(b >>> 4) + hex.charAt(b & 15);
+      }
+      return out;
+    },
+    parse: function (hexStr) {
+      var s = String(hexStr), words = [];
+      for (var i = 0; i < s.length; i += 2) {
+        var b = parseInt(s.substr(i, 2), 16);
+        var j = (i / 2) | 0;
+        words[j >>> 2] = ((words[j >>> 2] || 0) | (b << (24 - (j % 4) * 8))) >>> 0;
+      }
+      return new WordArray(words, s.length / 2);
+    }
+  };
+  var Base64 = {
+    _map: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+    stringify: function (wa) {
+      var map = Base64._map, out = "";
+      var bytes = wa.sigBytes;
+      for (var i = 0; i < bytes; i += 3) {
+        var b0 = (wa.words[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff;
+        var b1 = (i + 1 < bytes) ? ((wa.words[(i + 1) >>> 2] >>> (24 - ((i + 1) % 4) * 8)) & 0xff) : 0;
+        var b2 = (i + 2 < bytes) ? ((wa.words[(i + 2) >>> 2] >>> (24 - ((i + 2) % 4) * 8)) & 0xff) : 0;
+        var n = (b0 << 16) | (b1 << 8) | b2;
+        out += map.charAt((n >>> 18) & 63) + map.charAt((n >>> 12) & 63);
+        out += (i + 1 < bytes) ? map.charAt((n >>> 6) & 63) : "=";
+        out += (i + 2 < bytes) ? map.charAt(n & 63) : "=";
+      }
+      return out;
+    },
+    parse: function (b64Str) {
+      var s = String(b64Str).replace(/[^A-Za-z0-9+/=]/g, "");
+      var map = Base64._map, words = [], nBytes = 0;
+      var rev = {};
+      for (var k = 0; k < 64; k++) rev[map.charAt(k)] = k;
+      for (var i = 0; i + 3 < s.length + 1; i += 4) {
+        var c0 = rev[s.charAt(i)], c1 = rev[s.charAt(i + 1)];
+        var c2 = s.charAt(i + 2) === "=" ? 0 : rev[s.charAt(i + 2)];
+        var c3 = s.charAt(i + 3) === "=" ? 0 : rev[s.charAt(i + 3)];
+        var n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+        var chunk = [(n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+        var take = 3;
+        if (s.charAt(i + 3) === "=") take = 2;
+        if (s.charAt(i + 2) === "=") take = 1;
+        for (var t = 0; t < take; t++) {
+          var j = nBytes + t;
+          words[j >>> 2] = ((words[j >>> 2] || 0) | (chunk[t] << (24 - (j % 4) * 8))) >>> 0;
+        }
+        nBytes += take;
+      }
+      return new WordArray(words, nBytes);
+    }
+  };
+  var Utf8 = {
+    parse: function (str) {
+      var s = String(str), bytes = [];
+      for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        if (c < 128) bytes.push(c);
+        else if (c < 2048) { bytes.push((c >> 6) | 192); bytes.push((c & 63) | 128); }
+        else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+          var c2 = s.charCodeAt(i + 1);
+          if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
+            var cp = 0x10000 + ((c - 0xD800) << 10) + (c2 - 0xDC00);
+            bytes.push((cp >> 18) | 240); bytes.push(((cp >> 12) & 63) | 128);
+            bytes.push(((cp >> 6) & 63) | 128); bytes.push((cp & 63) | 128);
+            i++;
+          } else { bytes.push((c >> 12) | 224); bytes.push(((c >> 6) & 63) | 128); bytes.push((c & 63) | 128); }
+        } else { bytes.push((c >> 12) | 224); bytes.push(((c >> 6) & 63) | 128); bytes.push((c & 63) | 128); }
+      }
+      var words = [];
+      for (var q = 0; q < bytes.length; q++) {
+        words[q >>> 2] = ((words[q >>> 2] || 0) | (bytes[q] << (24 - (q % 4) * 8))) >>> 0;
+      }
+      return new WordArray(words, bytes.length);
+    },
+    stringify: function (wa) {
+      var bytes = [];
+      for (var i = 0; i < wa.sigBytes; i++) bytes.push((wa.words[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff);
+      var out = "", j = 0;
+      while (j < bytes.length) {
+        var c = bytes[j++];
+        if (c < 128) out += String.fromCharCode(c);
+        else if (c >= 192 && c < 224) { var c2 = bytes[j++]; out += String.fromCharCode(((c & 31) << 6) | (c2 & 63)); }
+        else if (c >= 224 && c < 240) { var d2 = bytes[j++], d3 = bytes[j++]; out += String.fromCharCode(((c & 15) << 12) | ((d2 & 63) << 6) | (d3 & 63)); }
+        else { var e2 = bytes[j++], e3 = bytes[j++], e4 = bytes[j++]; var cp = ((c & 7) << 18) | ((e2 & 63) << 12) | ((e3 & 63) << 6) | (e4 & 63); cp -= 0x10000; out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 1023)); }
+      }
+      return out;
+    }
+  };
+  var K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+  function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+  function sha256Words(words, sigBytes) {
+    var H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    var bitLen = sigBytes * 8;
+    var total = sigBytes + 1 + 8;
+    var padded = Math.ceil(total / 64) * 64;
+    var buf = new Array(padded);
+    for (var i = 0; i < padded; i++) buf[i] = 0;
+    for (var b = 0; b < sigBytes; b++) buf[b] = (words[b >>> 2] >>> (24 - (b % 4) * 8)) & 0xff;
+    buf[sigBytes] = 0x80;
+    // 64-bit big-endian bit length（消息 < 2^32 字节时高 32 位为 0）
+    buf[padded - 4] = (bitLen >>> 24) & 0xff;
+    buf[padded - 3] = (bitLen >>> 16) & 0xff;
+    buf[padded - 2] = (bitLen >>> 8) & 0xff;
+    buf[padded - 1] = bitLen & 0xff;
+    var W = new Array(64);
+    for (var off = 0; off < padded; off += 64) {
+      for (var t = 0; t < 16; t++) {
+        W[t] = ((buf[off + t * 4] << 24) | (buf[off + t * 4 + 1] << 16) | (buf[off + t * 4 + 2] << 8) | buf[off + t * 4 + 3]) >>> 0;
+      }
+      for (var u = 16; u < 64; u++) {
+        var s0 = (rotr(W[u - 15], 7) ^ rotr(W[u - 15], 18) ^ (W[u - 15] >>> 3)) >>> 0;
+        var s1 = (rotr(W[u - 2], 17) ^ rotr(W[u - 2], 19) ^ (W[u - 2] >>> 10)) >>> 0;
+        W[u] = (W[u - 16] + s0 + W[u - 7] + s1) >>> 0;
+      }
+      var a = H[0], bb = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+      for (var r = 0; r < 64; r++) {
+        var S1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
+        var ch = ((e & f) ^ ((~e) & g)) >>> 0;
+        var t1 = (h + S1 + ch + K[r] + W[r]) >>> 0;
+        var S0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
+        var maj = ((a & bb) ^ (a & c) ^ (bb & c)) >>> 0;
+        var t2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = bb; bb = a; a = (t1 + t2) >>> 0;
+      }
+      H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + bb) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+      H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+    }
+    return new WordArray(H, 32);
+  }
+  function toWordArray(msg) {
+    if (msg && typeof msg === "object" && typeof msg.words !== "undefined") return msg;
+    return Utf8.parse(String(msg == null ? "" : msg));
+  }
+  function SHA256(message) {
+    var wa = toWordArray(message);
+    return sha256Words(wa.words, wa.sigBytes);
+  }
+  function HmacSHA256(message, key) {
+    var keyWA = toWordArray(key);
+    var msgWA = toWordArray(message);
+    var blockBytes = 64;
+    var keyBytes = keyWA.sigBytes;
+    var kb = [];
+    for (var i = 0; i < keyBytes; i++) kb.push((keyWA.words[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff);
+    if (keyBytes > blockBytes) {
+      var hashed = sha256Words(keyWA.words, keyBytes);
+      kb = [];
+      for (var j = 0; j < 32; j++) kb.push((hashed.words[j >>> 2] >>> (24 - (j % 4) * 8)) & 0xff);
+    }
+    while (kb.length < blockBytes) kb.push(0);
+    var ipad = [], opad = [];
+    for (var k = 0; k < blockBytes; k++) { ipad.push(kb[k] ^ 0x36); opad.push(kb[k] ^ 0x5c); }
+    var inner = new WordArray([], 0);
+    var ipadWA = (function () { var w = []; for (var q = 0; q < 64; q++) w[q >>> 2] = ((w[q >>> 2] || 0) | (ipad[q] << (24 - (q % 4) * 8))) >>> 0; return new WordArray(w, 64); })();
+    var opadWA = (function () { var w2 = []; for (var q2 = 0; q2 < 64; q2++) w2[q2 >>> 2] = ((w2[q2 >>> 2] || 0) | (opad[q2] << (24 - (q2 % 4) * 8))) >>> 0; return new WordArray(w2, 64); })();
+    inner = inner.concat(ipadWA).concat(msgWA);
+    var innerHash = sha256Words(inner.words, inner.sigBytes);
+    var outer = new WordArray([], 0).concat(opadWA).concat(innerHash);
+    return sha256Words(outer.words, outer.sigBytes);
+  }
+  return {
+    enc: { Hex: Hex, Base64: Base64, Utf8: Utf8 },
+    SHA256: SHA256,
+    HmacSHA256: HmacSHA256
+  };
+}
+function __id84GetCryptoJS() {
+  return "var CryptoJS = (" + __id84CryptoJSLib.toString() + ")();";
 }
 
 var HikerSandbox = (function () {
@@ -20456,6 +20941,24 @@ var HikerSandbox = (function () {
     "    for (var ck in headers) if (String(ck).toLowerCase() === \"content-type\") ct = String(headers[ck]);",
     "    if (/application\\/json/i.test(ct)) body = JSON.stringify(body);",
     "    else { var parts = []; for (var bk in body) parts.push(encodeURIComponent(bk) + \"=\" + encodeURIComponent(body[bk] == null ? \"\" : String(body[bk]))); if (!ct) headers[\"Content-Type\"] = \"application/x-www-form-urlencoded\"; body = parts.join(\"&\"); }",
+    "  }",
+    "  /* id86：带 Referer/Origin 的请求改走中继——浏览器禁这两个头（forbidden header），",
+    "     fetch 发不出规则要的 Referer/Origin，服务器不给真 token；中继在服务端按原样",
+    "     发全头请求。中继不可达时回落直连，与修前行为一致。 */",
+    "  if (typeof __id85WsRelayUrl === 'string' && __id85WsRelayUrl) {",
+    "    var _hasRO = false;",
+    "    for (var _hk in headers) { var _lk = String(_hk).toLowerCase(); if (_lk === 'referer' || _lk === 'origin') { _hasRO = true; break; } }",
+    "    if (_hasRO) {",
+    "      var _fr = null, _relayOk = false;",
+    "      try {",
+    "        _fr = JSON.parse(__syncXhr('POST', __id85WsRelayUrl + '/fetch', { 'Content-Type': 'application/json' }, JSON.stringify({ url: p.url, method: method, headers: headers, body: (typeof body === 'string' ? body : null) })));",
+    "        _relayOk = (_fr && typeof _fr.status === 'number');",
+    "      } catch (e) { _relayOk = false; }",
+    "      if (_relayOk) {",
+    "        if (_fr.status >= 200 && _fr.status < 300) return __syncThenable(__normListText(_fr.body || ''));",
+    "        throw new Error('HTTP ' + _fr.status);",
+    "      }",
+    "    }",
     "  }",
     "  return __syncThenable(__normListText(__syncXhr(method, p.url, headers, body)));",
     "}",
@@ -20947,6 +21450,29 @@ var HikerSandbox = (function () {
     "}",
     "function toast(m) { /* v72：Worker 无 UI，toast 静默（规则函数页调它不报错即可）。 */ }",
     "function log(m) { /* v72：Worker 日志静默（规则 catch 里调 log 不报错即可）。 */ }",
+    "function getPath(p) { /* id84：海阔 getPath(hiker://files/...)——Worker 无文件系统，原样返回路径串；文件类操作由 Packages.java.io.File 垫片接住（截图是增强功能，不挡主路）。 */",
+    "  return String(p == null ? '' : p);",
+    "}",
+    "function batchFetch(reqs) { /* id84：海阔 batchFetch([{url, options}])——Worker 内同步 XHR 只能顺序跑，保持入参与出参顺序一一对应；单条失败记空串，不抛（规则按空结果跳过）。 */",
+    "  var arr = reqs || [];",
+    "  var out = [];",
+    "  for (var i = 0; i < arr.length; i++) {",
+    "    try { out.push(String(fetchText(arr[i].url, arr[i].options || {}))); } catch (e) { out.push(''); }",
+    "  }",
+    "  return out;",
+    "}",
+    "function be(tasks, done, n) { /* id84：海阔 be(tasks, done, 并发数)——Worker 内同步执行，只能顺序回落（规则随后有 forEach 补跑，done 幂等）；返回每任务的返回值数组。 */",
+    "  var arr = tasks || [];",
+    "  var out = [];",
+    "  for (var i = 0; i < arr.length; i++) {",
+    "    try { out.push(arr[i].func(arr[i].param)); } catch (e) { out.push(''); }",
+    "  }",
+    "  if (done && typeof done.func === 'function') { try { done.func(done.param); } catch (e) {} }",
+    "  return out;",
+    "}",
+    "function updateItem(id, fields) { /* id84：海阔 updateItem(id, {desc/img})——改已推列表里 extra.id 相同的卡；主线程收到消息后改 st.cards 与已渲染的卡片（EPG 正在播/截图更新走这里）。 */",
+    "  try { self.postMessage({ type: 'updateItem', id: String(id), fields: fields || {} }); } catch (e) {}",
+    "}",
     "var __reqCache = {}; /* v72：$.require(name) 的页模块缓存，同一页只加载一次。 */",
     "// id65: 内置 auto 模板（通用 CMS 式列表/详情页，不写站名/模板名）。$.require('hiker://page/auto...') 返回 {autoPage}；autoPage 按页面结构自动识别列表页/详情页，调 setResult 推数组。",
     "function __autoList(h) { /* id65: 列表页——CMS 式 vodlist 结构，每条取 href/title/data-original/actors/status。 */",
@@ -21080,7 +21606,7 @@ var HikerSandbox = (function () {
   var lastCaptured = {}, lastVars = null, lastItems = null, lastRefresh = false; /* v36 P3 */
   function ensure() {
     if (worker) return worker;
-    var blob = new Blob([WORKER_SRC + "\nvar Packages = (" + __v36PackagesShim.toString() + ")();"], { type: "text/javascript" }); /* v36 P3：Packages 垫片（同步 AES-GCM）拼进 Worker。 */
+    var blob = new Blob([WORKER_SRC + "\nvar Packages = (" + __v36PackagesShim.toString() + ")();" + "\nvar __id84CryptoJSLib = (" + __id84CryptoJSLib.toString() + ");" + "\nvar getCryptoJS = (" + __id84GetCryptoJS.toString() + ");" + "\nvar __id85WsRelayUrl = " + JSON.stringify(window.__id85WsRelayUrl || "http://8.138.214.88:18080") + ";"], { type: "text/javascript" }); /* v36 P3：Packages 垫片（同步 AES-GCM）拼进 Worker。id84：getCryptoJS（同步 HMAC-SHA256）同款注入。id85：__id85WsRelayUrl（SSLSocket 仿真的中继地址；主线程 window.__id85WsRelayUrl 未设时默认宝塔中继，测试台可覆盖为本地中继）。 */
     worker = new Worker(URL.createObjectURL(blob));
     ready = false;
     worker.onmessage = function (e) {
@@ -21096,6 +21622,7 @@ var HikerSandbox = (function () {
         });
         return;
       }
+      if (m.type === "updateItem") { genApplyUpdateItem(m); return; }
       if (m.type === "result") {
         var pr = pending[m.id];
         if (!pr) return;
