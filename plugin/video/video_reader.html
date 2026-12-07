@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 111;
+var PLUGIN_VERSION = 112;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -20434,10 +20434,13 @@ function __v36PackagesShim() {
         if (String(method).toUpperCase() === "OPTIONS") {
           /* id87：预检先走壳子桥（WebViewClient 拦截桥 URL，走原生 OkHttp 发全头 OPTIONS）；桥不可用时回落中继 /preflight；中继也不可达时回 -1。 */
           try {
-            var _pb = JSON.stringify({ url: u, headers: hdrs });
-            var _pfb = JSON.parse(__syncXhr("POST", __id87BridgeUrl + "/preflight", { "Content-Type": "application/json", "X-Bridge-Req": __id87B64(_pb) }, _pb));
-            if (typeof _pfb.status === "number") return _pfb.status;
-          } catch (e) {}
+            if (__id89BridgeTry()) {
+              var _pb = JSON.stringify({ url: u, headers: hdrs });
+              var _pfb = JSON.parse(__syncXhr("POST", __id87BridgeUrl + "/preflight", { "Content-Type": "application/json", "X-Bridge-Req": __id87B64(_pb) }, _pb, __id89BridgeTimeoutMs));
+              if (typeof _pfb.status === "number") return _pfb.status;
+              __id89BridgeFail();
+            }
+          } catch (e) { __id89BridgeFail(); }
           if (typeof __id85WsRelayUrl === "string" && __id85WsRelayUrl) {
             try {
               var _pf = JSON.parse(__syncXhr("POST", __id85WsRelayUrl + "/preflight", { "Content-Type": "application/json" }, JSON.stringify({ url: u, headers: hdrs })));
@@ -20516,10 +20519,12 @@ function __v36PackagesShim() {
     var txt = null;
     /* id87：换 node 先走壳子桥（WebViewClient 拦截桥 URL，做 TLS+WebSocket 字节回放）；桥不可用时回落中继 /wssock。 */
     try {
-      var _wb = JSON.stringify(payload);
-      txt = __syncXhr("POST", __id87BridgeUrl + "/wssock", { "Content-Type": "application/json", "X-Bridge-Req": __id87B64(_wb) }, _wb);
-      JSON.parse(txt); /* 桥回包须是 {session,bytes,closed} JSON，否则回落中继 */
-    } catch (e) { txt = null; }
+      if (__id89BridgeTry()) {
+        var _wb = JSON.stringify(payload);
+        txt = __syncXhr("POST", __id87BridgeUrl + "/wssock", { "Content-Type": "application/json", "X-Bridge-Req": __id87B64(_wb) }, _wb, __id89BridgeTimeoutMs);
+        JSON.parse(txt); /* 桥回包须是 {session,bytes,closed} JSON，否则回落中继 */
+      }
+    } catch (e) { txt = null; __id89BridgeFail(); }
     if (txt == null) txt = __syncXhr("POST", __id85WsRelayUrl + "/wssock", { "Content-Type": "application/json" }, JSON.stringify(payload));
     var j = JSON.parse(txt);
     if (j.session) this._session = j.session;
@@ -20903,10 +20908,10 @@ var HikerSandbox = (function () {
     "  }",
     "  return { url: s.slice(0, i1), opts: opts };",
     "}",
-    "function __syncXhr(method, url, headers, body) { /* v36 P3：Worker 里同步 XHR（主线程禁同步、Worker 允许）。 */",
+    "function __syncXhr(method, url, headers, body, timeoutMs) { /* v36 P3：Worker 里同步 XHR（主线程禁同步、Worker 允许）。id89：timeoutMs 可选（桥调用传 5 秒，默认 25000）。 */",
     "  var xhr = new XMLHttpRequest();",
     "  xhr.open(method, url, false);",
-    "  xhr.timeout = 25000;",
+    "  xhr.timeout = (typeof timeoutMs === \"number\" && timeoutMs > 0) ? timeoutMs : 25000;",
     "  var k;",
     "  for (k in headers) { try { xhr.setRequestHeader(k, String(headers[k])); } catch (e) {} }",
     "  try { xhr.send(body == null ? null : body); } catch (e) { throw new Error(\"取数失败：\" + (e.message || String(e))); }",
@@ -20914,6 +20919,9 @@ var HikerSandbox = (function () {
     "  if (xhr.status < 200 || xhr.status >= 300) throw new Error(\"HTTP \" + xhr.status);",
     "  return xhr.responseText;",
     "}",
+    "/* id89：桥熔断——桥调用一次失败（超时/异常），60 秒内后续桥调用直接跳过（走中继/直连），不再逐个烧超时；60 秒后自动重试桥。 */",
+    "function __id89BridgeTry() { return Date.now() >= __id89BridgeDeadUntil; }",
+    "function __id89BridgeFail() { __id89BridgeDeadUntil = Date.now() + 60000; }",
     "function __normListText(t) { /* id76: 列表 JSON 数组里，带集数字段的条目去掉 remarks（放送时间备注），让规则自己的回落逻辑取集数进度；只动顶层数组，其他文本原样返回。 */",
     "  try {",
     "    if (!t || typeof t !== 'string') return t;",
@@ -20968,10 +20976,13 @@ var HikerSandbox = (function () {
     "    /* id87：带 Referer/Origin 的请求先走壳子桥（WebViewClient 拦截桥 URL，走原生 OkHttp 发全头请求）；桥不可用（无拦截）时回落中继 /fetch，中继也不可达时回落直连。 */",
     "    var _fr = null, _relayOk = false;",
     "    try {",
+    "      if (__id89BridgeTry()) {",
     "      var _fb = JSON.stringify({ url: p.url, method: method, headers: headers, body: (typeof body === 'string' ? body : null) });",
-    "      _fr = JSON.parse(__syncXhr('POST', __id87BridgeUrl + '/fetch', { 'Content-Type': 'application/json', 'X-Bridge-Req': __id87B64(_fb) }, _fb));",
+    "      _fr = JSON.parse(__syncXhr('POST', __id87BridgeUrl + '/fetch', { 'Content-Type': 'application/json', 'X-Bridge-Req': __id87B64(_fb) }, _fb, __id89BridgeTimeoutMs));",
     "      _relayOk = (_fr && typeof _fr.status === 'number');",
-    "    } catch (e) { _relayOk = false; }",
+    "      if (!_relayOk) __id89BridgeFail();",
+    "      }",
+    "    } catch (e) { _relayOk = false; __id89BridgeFail(); }",
     "    if (!_relayOk && typeof __id85WsRelayUrl === 'string' && __id85WsRelayUrl) {",
     "      try {",
     "        _fr = JSON.parse(__syncXhr('POST', __id85WsRelayUrl + '/fetch', { 'Content-Type': 'application/json' }, JSON.stringify({ url: p.url, method: method, headers: headers, body: (typeof body === 'string' ? body : null) })));",
@@ -21629,7 +21640,7 @@ var HikerSandbox = (function () {
   var lastCaptured = {}, lastVars = null, lastItems = null, lastRefresh = false; /* v36 P3 */
   function ensure() {
     if (worker) return worker;
-    var blob = new Blob([WORKER_SRC + "\nvar Packages = (" + __v36PackagesShim.toString() + ")();" + "\nvar __id84CryptoJSLib = (" + __id84CryptoJSLib.toString() + ");" + "\nvar getCryptoJS = (" + __id84GetCryptoJS.toString() + ");" + "\nvar __id85WsRelayUrl = " + JSON.stringify(window.__id85WsRelayUrl || "http://8.138.214.88:18080") + ";" + "\nvar __id87BridgeUrl = " + JSON.stringify(window.__id87BridgeUrl || "https://hiker-bridge.internal") + ";"], { type: "text/javascript" }); /* v36 P3：Packages 垫片（同步 AES-GCM）拼进 Worker。id84：getCryptoJS（同步 HMAC-SHA256）同款注入。id85：__id85WsRelayUrl（SSLSocket 仿真的中继地址；主线程 window.__id85WsRelayUrl 未设时默认宝塔中继，测试台可覆盖为本地中继）。 */
+    var blob = new Blob([WORKER_SRC + "\nvar Packages = (" + __v36PackagesShim.toString() + ")();" + "\nvar __id84CryptoJSLib = (" + __id84CryptoJSLib.toString() + ");" + "\nvar getCryptoJS = (" + __id84GetCryptoJS.toString() + ");" + "\nvar __id85WsRelayUrl = " + JSON.stringify(window.__id85WsRelayUrl || "http://8.138.214.88:18080") + ";" + "\nvar __id87BridgeUrl = " + JSON.stringify(window.__id87BridgeUrl || "https://hiker-bridge.internal") + ";" + "\nvar __id89BridgeTimeoutMs = 5000;" + "\nvar __id89BridgeDeadUntil = 0;"], { type: "text/javascript" }); /* v36 P3：Packages 垫片（同步 AES-GCM）拼进 Worker。id84：getCryptoJS（同步 HMAC-SHA256）同款注入。id85：__id85WsRelayUrl（SSLSocket 仿真的中继地址；主线程 window.__id85WsRelayUrl 未设时默认宝塔中继，测试台可覆盖为本地中继）。 */
     worker = new Worker(URL.createObjectURL(blob));
     ready = false;
     worker.onmessage = function (e) {
