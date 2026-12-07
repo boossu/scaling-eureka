@@ -564,7 +564,7 @@ img{display:block}
 </div>
 <div id="toast" class="hidden" role="status"></div>
 <script>
-var PLUGIN_VERSION = 110;
+var PLUGIN_VERSION = 111;
 </script>
 <script>
 /* ---- mp4box 2.6.0 (MIT) vendored: styp chunk + all, CJS wrapped ---- */
@@ -20431,12 +20431,21 @@ function __v36PackagesShim() {
            UA + 空 Referer，服务器不认、返回假 token；中继在服务端发带全头的
            OPTIONS 到同一 URL，服务器才给真 token。中继不可达时回 -1，规则走
            原 fetch 兜底，与 id85 行为一致。 */
-        if (String(method).toUpperCase() === "OPTIONS" && typeof __id85WsRelayUrl === "string" && __id85WsRelayUrl) {
+        if (String(method).toUpperCase() === "OPTIONS") {
+          /* id87：预检先走壳子桥（WebViewClient 拦截桥 URL，走原生 OkHttp 发全头 OPTIONS）；桥不可用时回落中继 /preflight；中继也不可达时回 -1。 */
           try {
-            var _pf = JSON.parse(__syncXhr("POST", __id85WsRelayUrl + "/preflight", { "Content-Type": "application/json" }, JSON.stringify({ url: u, headers: hdrs })));
-            if (typeof _pf.status === "number") return _pf.status;
-            return -1;
-          } catch (e) { return -1; }
+            var _pb = JSON.stringify({ url: u, headers: hdrs });
+            var _pfb = JSON.parse(__syncXhr("POST", __id87BridgeUrl + "/preflight", { "Content-Type": "application/json", "X-Bridge-Req": __id87B64(_pb) }, _pb));
+            if (typeof _pfb.status === "number") return _pfb.status;
+          } catch (e) {}
+          if (typeof __id85WsRelayUrl === "string" && __id85WsRelayUrl) {
+            try {
+              var _pf = JSON.parse(__syncXhr("POST", __id85WsRelayUrl + "/preflight", { "Content-Type": "application/json" }, JSON.stringify({ url: u, headers: hdrs })));
+              if (typeof _pf.status === "number") return _pf.status;
+              return -1;
+            } catch (e) { return -1; }
+          }
+          return -1;
         }
         var xhr = new XMLHttpRequest();
         try { xhr.open(method, u, false); } catch (e) { return -1; }
@@ -20504,7 +20513,14 @@ function __v36PackagesShim() {
   __id85WsSocket.prototype._relayCall = function (bytesToSend) {
     var payload = { host: this._host, port: this._port, bytes: __id85B64encode(bytesToSend), read_timeout_ms: 5000, idle_ms: 500 };
     if (this._session) payload.session = this._session;
-    var txt = __syncXhr("POST", __id85WsRelayUrl + "/wssock", { "Content-Type": "application/json" }, JSON.stringify(payload));
+    var txt = null;
+    /* id87：换 node 先走壳子桥（WebViewClient 拦截桥 URL，做 TLS+WebSocket 字节回放）；桥不可用时回落中继 /wssock。 */
+    try {
+      var _wb = JSON.stringify(payload);
+      txt = __syncXhr("POST", __id87BridgeUrl + "/wssock", { "Content-Type": "application/json", "X-Bridge-Req": __id87B64(_wb) }, _wb);
+      JSON.parse(txt); /* 桥回包须是 {session,bytes,closed} JSON，否则回落中继 */
+    } catch (e) { txt = null; }
+    if (txt == null) txt = __syncXhr("POST", __id85WsRelayUrl + "/wssock", { "Content-Type": "application/json" }, JSON.stringify(payload));
     var j = JSON.parse(txt);
     if (j.session) this._session = j.session;
     var arr = __id85B64decode(j.bytes || "");
@@ -20921,6 +20937,7 @@ var HikerSandbox = (function () {
     "    return changed ? JSON.stringify(arr) : t;",
     "  } catch (e) { return t; }",
     "}",
+    "function __id87B64(s) { /* id87：JSON->base64（UTF-8），供 X-Bridge-Req 头；shouldInterceptRequest 读不到 POST body，只能读头。 */ try { return btoa(unescape(encodeURIComponent(String(s)))); } catch (e) { return ''; } }",
     "function fetchText(url, opts) { /* v36 P3：同步取数（Hiker 的 request() 是同步的）。先查 __syncFetch 预取表，再同步 XHR；返回 thenable 字符串。 */",
     "  var u = String(url);",
     "  if (u.indexOf(\"hiker://page/\") === 0) { /* v42：子页请求——把 pages 里那页的 js 源码包成 {rule} 返回（规则里 eval(JSON.parse(request(\"hiker://page/X\")).rule) 的写法靠它）。 */",
@@ -20945,19 +20962,25 @@ var HikerSandbox = (function () {
     "  /* id86：带 Referer/Origin 的请求改走中继——浏览器禁这两个头（forbidden header），",
     "     fetch 发不出规则要的 Referer/Origin，服务器不给真 token；中继在服务端按原样",
     "     发全头请求。中继不可达时回落直连，与修前行为一致。 */",
-    "  if (typeof __id85WsRelayUrl === 'string' && __id85WsRelayUrl) {",
-    "    var _hasRO = false;",
-    "    for (var _hk in headers) { var _lk = String(_hk).toLowerCase(); if (_lk === 'referer' || _lk === 'origin') { _hasRO = true; break; } }",
-    "    if (_hasRO) {",
-    "      var _fr = null, _relayOk = false;",
+    "  var _hasRO = false;",
+    "  for (var _hk in headers) { var _lk = String(_hk).toLowerCase(); if (_lk === 'referer' || _lk === 'origin') { _hasRO = true; break; } }",
+    "  if (_hasRO) {",
+    "    /* id87：带 Referer/Origin 的请求先走壳子桥（WebViewClient 拦截桥 URL，走原生 OkHttp 发全头请求）；桥不可用（无拦截）时回落中继 /fetch，中继也不可达时回落直连。 */",
+    "    var _fr = null, _relayOk = false;",
+    "    try {",
+    "      var _fb = JSON.stringify({ url: p.url, method: method, headers: headers, body: (typeof body === 'string' ? body : null) });",
+    "      _fr = JSON.parse(__syncXhr('POST', __id87BridgeUrl + '/fetch', { 'Content-Type': 'application/json', 'X-Bridge-Req': __id87B64(_fb) }, _fb));",
+    "      _relayOk = (_fr && typeof _fr.status === 'number');",
+    "    } catch (e) { _relayOk = false; }",
+    "    if (!_relayOk && typeof __id85WsRelayUrl === 'string' && __id85WsRelayUrl) {",
     "      try {",
     "        _fr = JSON.parse(__syncXhr('POST', __id85WsRelayUrl + '/fetch', { 'Content-Type': 'application/json' }, JSON.stringify({ url: p.url, method: method, headers: headers, body: (typeof body === 'string' ? body : null) })));",
     "        _relayOk = (_fr && typeof _fr.status === 'number');",
     "      } catch (e) { _relayOk = false; }",
-    "      if (_relayOk) {",
-    "        if (_fr.status >= 200 && _fr.status < 300) return __syncThenable(__normListText(_fr.body || ''));",
-    "        throw new Error('HTTP ' + _fr.status);",
-    "      }",
+    "    }",
+    "    if (_relayOk) {",
+    "      if (_fr.status >= 200 && _fr.status < 300) return __syncThenable(__normListText(_fr.body || ''));",
+    "      throw new Error('HTTP ' + _fr.status);",
     "    }",
     "  }",
     "  return __syncThenable(__normListText(__syncXhr(method, p.url, headers, body)));",
@@ -21606,7 +21629,7 @@ var HikerSandbox = (function () {
   var lastCaptured = {}, lastVars = null, lastItems = null, lastRefresh = false; /* v36 P3 */
   function ensure() {
     if (worker) return worker;
-    var blob = new Blob([WORKER_SRC + "\nvar Packages = (" + __v36PackagesShim.toString() + ")();" + "\nvar __id84CryptoJSLib = (" + __id84CryptoJSLib.toString() + ");" + "\nvar getCryptoJS = (" + __id84GetCryptoJS.toString() + ");" + "\nvar __id85WsRelayUrl = " + JSON.stringify(window.__id85WsRelayUrl || "http://8.138.214.88:18080") + ";"], { type: "text/javascript" }); /* v36 P3：Packages 垫片（同步 AES-GCM）拼进 Worker。id84：getCryptoJS（同步 HMAC-SHA256）同款注入。id85：__id85WsRelayUrl（SSLSocket 仿真的中继地址；主线程 window.__id85WsRelayUrl 未设时默认宝塔中继，测试台可覆盖为本地中继）。 */
+    var blob = new Blob([WORKER_SRC + "\nvar Packages = (" + __v36PackagesShim.toString() + ")();" + "\nvar __id84CryptoJSLib = (" + __id84CryptoJSLib.toString() + ");" + "\nvar getCryptoJS = (" + __id84GetCryptoJS.toString() + ");" + "\nvar __id85WsRelayUrl = " + JSON.stringify(window.__id85WsRelayUrl || "http://8.138.214.88:18080") + ";" + "\nvar __id87BridgeUrl = " + JSON.stringify(window.__id87BridgeUrl || "https://hiker-bridge.internal") + ";"], { type: "text/javascript" }); /* v36 P3：Packages 垫片（同步 AES-GCM）拼进 Worker。id84：getCryptoJS（同步 HMAC-SHA256）同款注入。id85：__id85WsRelayUrl（SSLSocket 仿真的中继地址；主线程 window.__id85WsRelayUrl 未设时默认宝塔中继，测试台可覆盖为本地中继）。 */
     worker = new Worker(URL.createObjectURL(blob));
     ready = false;
     worker.onmessage = function (e) {
