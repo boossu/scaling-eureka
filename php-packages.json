@@ -4,7 +4,7 @@
     "download": [
       {
         "name": "php-runtime-arm64-v8a.zip",
-        "url": "https://raw.githubusercontent.com/boossu/scaling-eureka/main/php-runtime-arm64-v8a.zip"
+        "url": "https://github.com/boossu/scaling-eureka/releases/download/php-runtime-v1/php-runtime-arm64-v8a.zip"
       }
     ]
   }
